@@ -1,5 +1,5 @@
 name: OBELISKEconomy
-version: 1.4.0
+version: 1.4.1
 main: net.obelisk.economy.OBELISKEconomy
 api-version: '26.3'
 author: OBELISK
@@ -23,8 +23,8 @@ commands:
     aliases: [auction, auctionhouse]
     usage: /ah [mine|sell|auction|cancel]
   market:
-    description: Browse and manage rented OBELISK player-market stalls.
-    usage: /market [browse|stalls|rent|stock|release|help]
+    description: Browse and manage rented OBELISK player-market stalls and physical areas.
+    usage: /market [browse|stalls|rent|stock|release|wand|setarea|help]
   mailbox:
     description: Open your OBELISK item delivery mailbox.
     aliases: [mail, deliveries]
