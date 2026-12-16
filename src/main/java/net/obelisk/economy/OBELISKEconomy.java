@@ -80,7 +80,7 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
             Bukkit.getPluginManager().registerEvents(this, this);
             startAuctionTimer();
 
-            getLogger().info("OBELISK Economy enabled with physical banknotes.");
+            getLogger().info("OBELISK Economy enabled with banknotes, trading, auctions and mailbox.");
 
         } catch (Exception e) {
             getLogger().severe("Could not start economy database: " + e.getMessage());
@@ -573,6 +573,9 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
                 "§eUse /trade <player>."));
             inv.setItem(22, menuItem(Material.BOOK, "My History",
                 "§7View your own latest transactions."));
+            inv.setItem(23, menuItem(Material.CHEST, "Item Mailbox",
+                "§7Collect auction purchases and returned items.",
+                "§eClick to open /mailbox."));
 
             if (player.hasPermission("obelisk.admin")) {
                 inv.setItem(24, menuItem(Material.WRITABLE_BOOK, "Global History",
@@ -691,6 +694,8 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
                         player.closeInventory();
                         player.performCommand("es history");
                     }
+
+                    case 23 -> openMailbox(player, 0);
 
                     case 24 -> {
                         if (!player.hasPermission("obelisk.admin")) {
@@ -839,6 +844,15 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
 
                 msg(to, "Received " + amount + " ES from " + from.getName() + ".");
 
+                return true;
+            }
+
+            if (command.getName().equalsIgnoreCase("mailbox")) {
+                if (!(sender instanceof Player player)) {
+                    msg(sender, "Players only.");
+                    return true;
+                }
+                openMailbox(player, 0);
                 return true;
             }
 
@@ -1444,6 +1458,21 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
         }
     }
 
+    private static final class MailboxHolder implements InventoryHolder {
+        final int page;
+        final Map<Integer, Long> mailIds = new HashMap<>();
+        Inventory inventory;
+
+        MailboxHolder(int page) {
+            this.page = page;
+        }
+
+        @Override
+        public Inventory getInventory() {
+            return inventory;
+        }
+    }
+
     private byte[] serializeItem(ItemStack item) throws Exception {
         try (java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
              org.bukkit.util.io.BukkitObjectOutputStream out =
@@ -1510,49 +1539,145 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
         }
     }
 
-    private void deliverItemMail(Player player) {
+    private int mailboxCount(UUID playerId) throws SQLException {
         try (PreparedStatement p = db.prepareStatement(
-            "SELECT id,item,reason FROM item_mail WHERE player_uuid=? ORDER BY id")) {
-            p.setString(1, player.getUniqueId().toString());
+            "SELECT COUNT(*) FROM item_mail WHERE player_uuid=?")) {
+            p.setString(1, playerId.toString());
             try (ResultSet r = p.executeQuery()) {
-                List<Long> delivered = new ArrayList<>();
-                Map<Long, byte[]> remaining = new LinkedHashMap<>();
-                Map<Long, String> reasons = new HashMap<>();
-                while (r.next()) {
-                    long id = r.getLong("id");
-                    ItemStack item = deserializeItem(r.getBytes("item"));
-                    Map<Integer, ItemStack> leftovers = player.getInventory().addItem(item);
-                    if (leftovers.isEmpty()) {
-                        delivered.add(id);
-                        reasons.put(id, r.getString("reason"));
-                    } else {
-                        ItemStack left = leftovers.values().iterator().next();
-                        remaining.put(id, serializeItem(left));
-                    }
-                }
-                for (long id : delivered) {
-                    try (PreparedStatement d = db.prepareStatement("DELETE FROM item_mail WHERE id=?")) {
-                        d.setLong(1, id);
-                        d.executeUpdate();
-                    }
-                }
-                for (Map.Entry<Long, byte[]> entry : remaining.entrySet()) {
-                    try (PreparedStatement u = db.prepareStatement("UPDATE item_mail SET item=? WHERE id=?")) {
-                        u.setBytes(1, entry.getValue());
-                        u.setLong(2, entry.getKey());
-                        u.executeUpdate();
-                    }
-                }
-                if (!delivered.isEmpty()) {
-                    msg(player, "You received " + delivered.size() +
-                        " item delivery/deliveries from the OBELISK marketplace.");
-                }
-                if (!remaining.isEmpty()) {
-                    msg(player, "Your item mailbox still has deliveries. Make inventory space and relog.");
-                }
+                return r.next() ? r.getInt(1) : 0;
+            }
+        }
+    }
+
+    // Mail is deliberately not pushed into a player's inventory automatically.
+    // Players claim deliveries from /mailbox so full inventories never cause drops.
+    private void deliverItemMail(Player player) {
+        try {
+            int count = mailboxCount(player.getUniqueId());
+            if (count > 0) {
+                msg(player, "You have " + count + " item delivery/deliveries waiting. Use /mailbox to collect them.");
             }
         } catch (Exception e) {
-            getLogger().warning("Could not deliver item mailbox for " + player.getName() + ": " + e.getMessage());
+            getLogger().warning("Could not check item mailbox for " + player.getName() + ": " + e.getMessage());
+        }
+    }
+
+    private void openMailbox(Player player, int requestedPage) {
+        try {
+            int page = Math.max(0, requestedPage);
+            MailboxHolder holder = new MailboxHolder(page);
+            Inventory inv = Bukkit.createInventory(holder, 54, "§8OBELISK Mailbox");
+            holder.inventory = inv;
+
+            try (PreparedStatement p = db.prepareStatement(
+                "SELECT id,item,reason,created_at FROM item_mail WHERE player_uuid=? ORDER BY id DESC LIMIT 45 OFFSET ?")) {
+                p.setString(1, player.getUniqueId().toString());
+                p.setInt(2, page * 45);
+                try (ResultSet r = p.executeQuery()) {
+                    int slot = 0;
+                    while (r.next() && slot < 45) {
+                        ItemStack display = deserializeItem(r.getBytes("item"));
+                        ItemMeta meta = display.getItemMeta();
+                        List<String> lore = meta != null && meta.hasLore() && meta.getLore() != null
+                            ? new ArrayList<>(meta.getLore()) : new ArrayList<>();
+                        lore.add("§8----------------");
+                        lore.add("§7From: §f" + r.getString("reason"));
+                        lore.add("§eClick to claim this item");
+                        if (meta != null) {
+                            meta.setLore(lore);
+                            display.setItemMeta(meta);
+                        }
+                        inv.setItem(slot, display);
+                        holder.mailIds.put(slot, r.getLong("id"));
+                        slot++;
+                    }
+                }
+            }
+
+            int count = mailboxCount(player.getUniqueId());
+            inv.setItem(49, menuItem(Material.BOOK, "Mailbox Information",
+                "§7Waiting deliveries: §b" + count,
+                "§7Click an item to claim it.",
+                "§7Items stay here until claimed."));
+            inv.setItem(45, menuItem(Material.ARROW, "Previous Page"));
+            inv.setItem(53, menuItem(Material.ARROW, "Next Page"));
+            player.openInventory(inv);
+        } catch (Exception e) {
+            getLogger().warning("Could not open item mailbox: " + e.getMessage());
+            msg(player, "Could not open your mailbox.");
+        }
+    }
+
+    private void claimMailboxItem(Player player, long mailId) throws Exception {
+        byte[] bytes;
+        try (PreparedStatement p = db.prepareStatement(
+            "SELECT item FROM item_mail WHERE id=? AND player_uuid=?")) {
+            p.setLong(1, mailId);
+            p.setString(2, player.getUniqueId().toString());
+            try (ResultSet r = p.executeQuery()) {
+                if (!r.next()) {
+                    msg(player, "That mailbox item is no longer available.");
+                    return;
+                }
+                bytes = r.getBytes("item");
+            }
+        }
+
+        ItemStack item = deserializeItem(bytes);
+        ItemStack[] snapshot = inventorySnapshot(player.getInventory());
+        Map<Integer, ItemStack> leftovers = player.getInventory().addItem(item.clone());
+        if (!leftovers.isEmpty()) {
+            restoreInventory(player.getInventory(), snapshot);
+            msg(player, "Your inventory is full. Make room before claiming this item.");
+            return;
+        }
+
+        db.setAutoCommit(false);
+        try (PreparedStatement d = db.prepareStatement(
+            "DELETE FROM item_mail WHERE id=? AND player_uuid=?")) {
+            d.setLong(1, mailId);
+            d.setString(2, player.getUniqueId().toString());
+            if (d.executeUpdate() != 1) {
+                throw new IllegalStateException("Mailbox item was already claimed.");
+            }
+            db.commit();
+            msg(player, "Claimed " + item.getAmount() + "x " + item.getType() + ".");
+        } catch (Exception e) {
+            db.rollback();
+            restoreInventory(player.getInventory(), snapshot);
+            throw e;
+        } finally {
+            db.setAutoCommit(true);
+        }
+    }
+
+    @EventHandler
+    public void onMailboxClick(InventoryClickEvent event) {
+        if (!(event.getWhoClicked() instanceof Player player)) return;
+        if (!(event.getView().getTopInventory().getHolder() instanceof MailboxHolder holder)) return;
+        event.setCancelled(true);
+        if (event.getClickedInventory() != event.getView().getTopInventory()) return;
+
+        int slot = event.getRawSlot();
+        if (slot == 45) {
+            openMailbox(player, Math.max(0, holder.page - 1));
+        } else if (slot == 53) {
+            openMailbox(player, holder.page + 1);
+        } else if (holder.mailIds.containsKey(slot)) {
+            try {
+                claimMailboxItem(player, holder.mailIds.get(slot));
+                openMailbox(player, holder.page);
+            } catch (Exception e) {
+                getLogger().warning("Mailbox claim failed: " + e.getMessage());
+                msg(player, "Could not claim that item. It is still safely stored in your mailbox.");
+            }
+        }
+    }
+
+    @EventHandler
+    public void onMailboxDrag(org.bukkit.event.inventory.InventoryDragEvent event) {
+        if (event.getView().getTopInventory().getHolder() instanceof MailboxHolder) {
+            event.setCancelled(true);
         }
     }
 
@@ -2113,7 +2238,7 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
             } finally {
                 db.setAutoCommit(true);
             }
-            msg(buyer, "Purchase successful. Your item will be delivered to your inventory.");
+            msg(buyer, "Purchase successful. Your item is waiting in /mailbox.");
             Player seller = Bukkit.getPlayer(sellerId);
             if (seller != null) msg(seller, "Your auction item sold for " + price + " ES. Fee: " + fee + " ES.");
             deliverItemMail(buyer);
