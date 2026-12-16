@@ -3,6 +3,8 @@ package net.obelisk.economy;
 
 import org.bukkit.Bukkit;
 import org.bukkit.Material;
+import org.bukkit.Location;
+import org.bukkit.block.Block;
 import org.bukkit.NamespacedKey;
 import org.bukkit.OfflinePlayer;
 import org.bukkit.command.Command;
@@ -11,6 +13,10 @@ import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
 import org.bukkit.event.inventory.InventoryClickEvent;
+import org.bukkit.event.block.Action;
+import org.bukkit.event.block.BlockBreakEvent;
+import org.bukkit.event.block.BlockPlaceEvent;
+import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryHolder;
 import org.bukkit.inventory.ItemStack;
@@ -30,6 +36,8 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
 
     private Connection db;
     private NamespacedKey banknoteKey;
+    private NamespacedKey marketWandKey;
+    private final Map<UUID, Location[]> marketSelections = new HashMap<>();
 
     private static final long STARTING_BALANCE = 100;
     private static final long INITIAL_TREASURY = 500_000;
@@ -56,6 +64,7 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
             );
 
             banknoteKey = new NamespacedKey(this, "banknote_id");
+            marketWandKey = new NamespacedKey(this, "market_wand");
 
             try (Statement s = db.createStatement()) {
                 s.executeUpdate("CREATE TABLE IF NOT EXISTS accounts (uuid TEXT PRIMARY KEY, name TEXT NOT NULL, balance INTEGER NOT NULL CHECK(balance >= 0))");
@@ -1450,6 +1459,78 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
 
     // ------------------------- PLAYER MARKET -------------------------
 
+    @EventHandler
+    public void onMarketWandUse(PlayerInteractEvent event) {
+        ItemStack held = event.getItem();
+        if (held == null || !held.hasItemMeta() || marketWandKey == null) return;
+        if (!held.getItemMeta().getPersistentDataContainer().has(marketWandKey, PersistentDataType.BYTE)) return;
+        if (!event.getPlayer().hasPermission("obelisk.admin")) { event.setCancelled(true); return; }
+        if (event.getClickedBlock() == null) return;
+        Action action = event.getAction();
+        if (action != Action.LEFT_CLICK_BLOCK && action != Action.RIGHT_CLICK_BLOCK) return;
+        event.setCancelled(true);
+        UUID uuid = event.getPlayer().getUniqueId();
+        Location[] corners = marketSelections.computeIfAbsent(uuid, ignored -> new Location[2]);
+        int index = action == Action.LEFT_CLICK_BLOCK ? 0 : 1;
+        corners[index] = event.getClickedBlock().getLocation();
+        msg(event.getPlayer(), (index == 0 ? "Corner 1" : "Corner 2") + " selected: " +
+            corners[index].getBlockX() + ", " + corners[index].getBlockY() + ", " + corners[index].getBlockZ());
+        if (corners[0] != null && corners[1] != null) msg(event.getPlayer(), "Now assign it with /market setarea <id>.");
+    }
+
+    private boolean mayBuildInMarketArea(Player player, Location location) throws SQLException {
+        if (player.hasPermission("obelisk.admin")) return true;
+        try (PreparedStatement q = db.prepareStatement(
+            "SELECT s.owner_uuid,s.status,s.expires_at FROM market_areas a " +
+            "JOIN market_stalls s ON s.stall_id=a.stall_id WHERE a.world=? " +
+            "AND ? BETWEEN a.min_x AND a.max_x AND ? BETWEEN a.min_y AND a.max_y " +
+            "AND ? BETWEEN a.min_z AND a.max_z LIMIT 1")) {
+            q.setString(1, location.getWorld().getName()); q.setInt(2, location.getBlockX());
+            q.setInt(3, location.getBlockY()); q.setInt(4, location.getBlockZ());
+            try (ResultSet r = q.executeQuery()) {
+                if (!r.next()) return true;
+                return "RENTED".equals(r.getString("status"))
+                    && r.getLong("expires_at") > System.currentTimeMillis()
+                    && player.getUniqueId().toString().equals(r.getString("owner_uuid"));
+            }
+        }
+    }
+
+    @EventHandler
+    public void onMarketAreaBreak(BlockBreakEvent event) {
+        ItemStack held = event.getPlayer().getInventory().getItemInMainHand();
+        if (held.hasItemMeta() && marketWandKey != null
+            && held.getItemMeta().getPersistentDataContainer().has(marketWandKey, PersistentDataType.BYTE)) {
+            event.setCancelled(true);
+            return;
+        }
+        try {
+            if (!mayBuildInMarketArea(event.getPlayer(), event.getBlock().getLocation())) {
+                event.setCancelled(true); msg(event.getPlayer(), "You cannot break blocks in this market stall.");
+            }
+        } catch (SQLException e) { event.setCancelled(true); getLogger().warning("Market area check failed: " + e.getMessage()); }
+    }
+
+    @EventHandler
+    public void onMarketAreaPlace(BlockPlaceEvent event) {
+        try {
+            if (!mayBuildInMarketArea(event.getPlayer(), event.getBlock().getLocation())) {
+                event.setCancelled(true); msg(event.getPlayer(), "You cannot place blocks in this market stall.");
+            }
+        } catch (SQLException e) { event.setCancelled(true); getLogger().warning("Market area check failed: " + e.getMessage()); }
+    }
+
+    @EventHandler
+    public void onMarketAreaInteract(PlayerInteractEvent event) {
+        if (event.getClickedBlock() == null || event.getItem() != null && event.getItem().hasItemMeta()
+            && event.getItem().getItemMeta().getPersistentDataContainer().has(marketWandKey, PersistentDataType.BYTE)) return;
+        try {
+            if (!mayBuildInMarketArea(event.getPlayer(), event.getClickedBlock().getLocation())) {
+                event.setCancelled(true); msg(event.getPlayer(), "You cannot use blocks in this market stall.");
+            }
+        } catch (SQLException e) { event.setCancelled(true); getLogger().warning("Market area check failed: " + e.getMessage()); }
+    }
+
     private static final class MarketHolder implements InventoryHolder {
         final int page;
         final Map<Integer, Long> stockIds = new HashMap<>();
@@ -1525,6 +1606,59 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
             openMarketMenu(player, 0); return true;
         }
         String sub = args[0].toLowerCase(Locale.ROOT);
+        if (sub.equals("wand")) {
+            if (!player.hasPermission("obelisk.admin")) { msg(player, "No permission."); return true; }
+            ItemStack wand = new ItemStack(Material.GOLDEN_AXE);
+            ItemMeta wandMeta = wand.getItemMeta();
+            wandMeta.setDisplayName("§6OBELISK Market Wand");
+            wandMeta.setLore(Arrays.asList("§7Left-click: first corner", "§7Right-click: second corner", "§7Then use /market setarea <id>"));
+            wandMeta.getPersistentDataContainer().set(marketWandKey, PersistentDataType.BYTE, (byte) 1);
+            wand.setItemMeta(wandMeta);
+            Map<Integer, ItemStack> leftovers = player.getInventory().addItem(wand);
+            for (ItemStack leftover : leftovers.values()) player.getWorld().dropItemNaturally(player.getLocation(), leftover);
+            msg(player, "Market Wand given. Select two corners of a stall area.");
+            return true;
+        }
+        if (sub.equals("setarea") && args.length == 2) {
+            if (!player.hasPermission("obelisk.admin")) { msg(player, "No permission."); return true; }
+            Location[] corners = marketSelections.get(player.getUniqueId());
+            if (corners == null || corners[0] == null || corners[1] == null) {
+                msg(player, "Select both corners first with /market wand."); return true;
+            }
+            if (!corners[0].getWorld().equals(corners[1].getWorld())) {
+                msg(player, "Both corners must be in the same world."); return true;
+            }
+            String id = args[1].toUpperCase(Locale.ROOT);
+            try (PreparedStatement exists = db.prepareStatement("SELECT 1 FROM market_stalls WHERE stall_id=?")) {
+                exists.setString(1, id);
+                try (ResultSet rs = exists.executeQuery()) {
+                    if (!rs.next()) { msg(player, "That stall does not exist. Create it with /market create " + id + "."); return true; }
+                }
+            }
+            int minX = Math.min(corners[0].getBlockX(), corners[1].getBlockX());
+            int minY = Math.min(corners[0].getBlockY(), corners[1].getBlockY());
+            int minZ = Math.min(corners[0].getBlockZ(), corners[1].getBlockZ());
+            int maxX = Math.max(corners[0].getBlockX(), corners[1].getBlockX());
+            int maxY = Math.max(corners[0].getBlockY(), corners[1].getBlockY());
+            int maxZ = Math.max(corners[0].getBlockZ(), corners[1].getBlockZ());
+            try (PreparedStatement q = db.prepareStatement("SELECT stall_id,min_x,min_y,min_z,max_x,max_y,max_z FROM market_areas WHERE world=? AND stall_id<>?")) {
+                q.setString(1, corners[0].getWorld().getName()); q.setString(2, id);
+                try (ResultSet rs = q.executeQuery()) {
+                    while (rs.next()) {
+                        boolean overlaps = minX <= rs.getInt("max_x") && maxX >= rs.getInt("min_x")
+                            && minY <= rs.getInt("max_y") && maxY >= rs.getInt("min_y")
+                            && minZ <= rs.getInt("max_z") && maxZ >= rs.getInt("min_z");
+                        if (overlaps) { msg(player, "This area overlaps stall " + rs.getString("stall_id") + ". Choose another area."); return true; }
+                    }
+                }
+            }
+            try (PreparedStatement up = db.prepareStatement("INSERT INTO market_areas(stall_id,world,min_x,min_y,min_z,max_x,max_y,max_z) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(stall_id) DO UPDATE SET world=excluded.world,min_x=excluded.min_x,min_y=excluded.min_y,min_z=excluded.min_z,max_x=excluded.max_x,max_y=excluded.max_y,max_z=excluded.max_z")) {
+                up.setString(1, id); up.setString(2, corners[0].getWorld().getName());
+                up.setInt(3,minX); up.setInt(4,minY); up.setInt(5,minZ); up.setInt(6,maxX); up.setInt(7,maxY); up.setInt(8,maxZ); up.executeUpdate();
+            }
+            marketSelections.remove(player.getUniqueId());
+            msg(player, "Physical area assigned to market stall " + id + "."); return true;
+        }
         if (sub.equals("create")) {
             if (!player.hasPermission("obelisk.admin") || args.length != 2) {
                 msg(player, "Admin usage: /market create <stall-id>"); return true;
@@ -1591,7 +1725,7 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
         }
         if (sub.equals("help")) {
             msg(player, "/market | /market stalls | /market rent <id> | /market stock <price> | /market release");
-            msg(player, "Admin: /market create <id>. Weekly rent: " + MARKET_RENT_ES + " ES."); return true;
+            msg(player, "Admin: /market create <id> | /market wand | /market setarea <id>. Weekly rent: " + MARKET_RENT_ES + " ES."); return true;
         }
         msg(player, "Use /market help."); return true;
     }
@@ -1738,6 +1872,7 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
                 "owner_uuid TEXT NOT NULL, owner_name TEXT NOT NULL, item BLOB NOT NULL, " +
                 "price INTEGER NOT NULL, created_at INTEGER NOT NULL)");
             s.executeUpdate("CREATE INDEX IF NOT EXISTS market_stock_stall ON market_stock(stall_id)");
+            s.executeUpdate("CREATE TABLE IF NOT EXISTS market_areas (stall_id TEXT PRIMARY KEY, world TEXT NOT NULL, min_x INTEGER NOT NULL, min_y INTEGER NOT NULL, min_z INTEGER NOT NULL, max_x INTEGER NOT NULL, max_y INTEGER NOT NULL, max_z INTEGER NOT NULL)");
         }
     }
 
