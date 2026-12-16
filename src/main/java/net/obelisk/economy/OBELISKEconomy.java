@@ -8,6 +8,11 @@ import org.bukkit.OfflinePlayer;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.Listener;
+import org.bukkit.event.inventory.InventoryClickEvent;
+import org.bukkit.inventory.Inventory;
+import org.bukkit.inventory.InventoryHolder;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.PlayerInventory;
 import org.bukkit.inventory.meta.ItemMeta;
@@ -18,7 +23,8 @@ import java.io.File;
 import java.sql.*;
 import java.util.*;
 
-public final class OBELISKEconomy extends JavaPlugin {
+public final class OBELISKEconomy extends JavaPlugin implements Listener {
+
     private Connection db;
     private NamespacedKey tokenKey;
 
@@ -57,7 +63,9 @@ public final class OBELISKEconomy extends JavaPlugin {
                 p.executeUpdate();
             }
 
-            getLogger().info("OBELISK Economy 1.1.0 enabled.");
+            Bukkit.getPluginManager().registerEvents(this, this);
+
+            getLogger().info("OBELISK Economy 1.2.0 enabled.");
 
         } catch (Exception e) {
             getLogger().severe("Could not start economy database: " + e.getMessage());
@@ -94,6 +102,7 @@ public final class OBELISKEconomy extends JavaPlugin {
             "SELECT balance FROM accounts WHERE uuid=?"
         )) {
             p.setString(1, id.toString());
+
             try (ResultSet r = p.executeQuery()) {
                 return r.next() ? r.getLong(1) : 0;
             }
@@ -135,6 +144,7 @@ public final class OBELISKEconomy extends JavaPlugin {
 
     private void log(String actor, String target, long amount, String type)
         throws SQLException {
+
         try (PreparedStatement p = db.prepareStatement(
             "INSERT INTO transactions(actor,target,amount,type) VALUES(?,?,?,?)"
         )) {
@@ -244,6 +254,143 @@ public final class OBELISKEconomy extends JavaPlugin {
         }
     }
 
+    // =========================
+    // BANK GUI
+    // =========================
+
+    private static class BankMenuHolder implements InventoryHolder {
+        private Inventory inventory;
+
+        @Override
+        public Inventory getInventory() {
+            return inventory;
+        }
+    }
+
+    private ItemStack menuItem(Material material, String name, String... lore) {
+        ItemStack item = new ItemStack(material);
+        ItemMeta meta = item.getItemMeta();
+
+        meta.setDisplayName("§b" + name);
+        meta.setLore(Arrays.asList(lore));
+
+        item.setItemMeta(meta);
+        return item;
+    }
+
+    private void openBankMenu(Player p) {
+        try {
+            BankMenuHolder holder = new BankMenuHolder();
+
+            Inventory inv = Bukkit.createInventory(
+                holder, 27, "§8OBELISK Central Bank"
+            );
+
+            holder.inventory = inv;
+
+            long bal = balance(p.getUniqueId(), p.getName());
+
+            inv.setItem(4, menuItem(
+                Material.EMERALD,
+                "Your Balance",
+                "§7Current balance: §b" + bal + " ES"
+            ));
+
+            inv.setItem(10, menuItem(
+                Material.CHEST,
+                "Deposit 1 ES",
+                "§7Deposit one physical EcoShard."
+            ));
+
+            inv.setItem(11, menuItem(
+                Material.HOPPER,
+                "Withdraw 1 ES",
+                "§7Withdraw one physical EcoShard."
+            ));
+
+            inv.setItem(13, menuItem(
+                Material.NETHERITE_INGOT,
+                "Buy Netherite",
+                "§7Price: §b600 ES",
+                "§7Click to buy one ingot."
+            ));
+
+            inv.setItem(15, menuItem(
+                Material.GOLD_INGOT,
+                "Sell Netherite",
+                "§7Price: §b500 ES",
+                "§7Click to sell one ingot."
+            ));
+
+            inv.setItem(22, menuItem(
+                Material.BOOK,
+                "Transaction History",
+                "§7View recent transactions."
+            ));
+
+            p.openInventory(inv);
+
+        } catch (Exception e) {
+            getLogger().warning("Could not open bank menu: " + e.getMessage());
+            msg(p, "Could not open the bank menu.");
+        }
+    }
+
+    @EventHandler
+    public void onBankMenuClick(InventoryClickEvent event) {
+        if (!(event.getWhoClicked() instanceof Player p)) return;
+
+        if (!(event.getInventory().getHolder() instanceof BankMenuHolder)) {
+            return;
+        }
+
+        event.setCancelled(true);
+
+        if (event.getClickedInventory() != event.getView().getTopInventory()) {
+            return;
+        }
+
+        int slot = event.getRawSlot();
+
+        switch (slot) {
+            case 4:
+                openBankMenu(p);
+                break;
+
+            case 10:
+                p.closeInventory();
+                p.performCommand("es deposit 1");
+                break;
+
+            case 11:
+                p.closeInventory();
+                p.performCommand("es withdraw 1");
+                break;
+
+            case 13:
+                p.closeInventory();
+                p.performCommand("es exchange buy 1");
+                break;
+
+            case 15:
+                p.closeInventory();
+                p.performCommand("es exchange sell 1");
+                break;
+
+            case 22:
+                p.closeInventory();
+                p.performCommand("es history");
+                break;
+
+            default:
+                break;
+        }
+    }
+
+    // =========================
+    // COMMANDS
+    // =========================
+
     @Override
     public boolean onCommand(
         CommandSender sender,
@@ -260,6 +407,7 @@ public final class OBELISKEconomy extends JavaPlugin {
 
                 msg(sender, "Your balance: §b"
                     + balance(p.getUniqueId(), p.getName()) + " ES");
+
                 return true;
             }
 
@@ -309,6 +457,7 @@ public final class OBELISKEconomy extends JavaPlugin {
                     setBalance(from.getUniqueId(), from.getName(), fromBal - total);
 
                     long toBal = balance(to.getUniqueId(), to.getName());
+
                     setBalance(to.getUniqueId(), to.getName(),
                         Math.addExact(toBal, amount));
 
@@ -322,13 +471,16 @@ public final class OBELISKEconomy extends JavaPlugin {
                 } catch (Exception e) {
                     db.rollback();
                     throw e;
+
                 } finally {
                     db.setAutoCommit(true);
                 }
 
                 msg(from, "Sent " + amount + " ES to " + to.getName()
                     + ". Fee: " + fee + " ES.");
+
                 msg(to, "Received " + amount + " ES from " + from.getName() + ".");
+
                 return true;
             }
 
@@ -338,6 +490,7 @@ public final class OBELISKEconomy extends JavaPlugin {
 
         } catch (NumberFormatException e) {
             msg(sender, "Use a whole number for the amount.");
+
         } catch (Exception e) {
             getLogger().warning("Command error: " + e.getMessage());
             msg(sender, "An economy error occurred. Please contact an administrator.");
@@ -350,11 +503,21 @@ public final class OBELISKEconomy extends JavaPlugin {
         throws Exception {
 
         if (a.length == 0) {
-            msg(sender, "Commands: /es deposit, /es withdraw, /es exchange, /es treasury, /es history, /es admin");
+            msg(sender, "Commands: /es menu, /es deposit, /es withdraw, /es exchange, /es treasury, /es history, /es admin");
             return true;
         }
 
         String sub = a[0].toLowerCase(Locale.ROOT);
+
+        if (sub.equals("menu")) {
+            if (!(sender instanceof Player p)) {
+                msg(sender, "Players only.");
+                return true;
+            }
+
+            openBankMenu(p);
+            return true;
+        }
 
         if (sub.equals("treasury")) {
             msg(sender, "Central Bank treasury: §b" + treasury() + " ES");
@@ -402,6 +565,8 @@ public final class OBELISKEconomy extends JavaPlugin {
                     return true;
                 }
 
+                ItemStack[] snapshot = inventorySnapshot(p.getInventory());
+
                 db.setAutoCommit(false);
 
                 try {
@@ -414,11 +579,14 @@ public final class OBELISKEconomy extends JavaPlugin {
                     }
 
                     log(p.getName(), "Physical ES", amount, "WITHDRAW");
+
                     db.commit();
 
                 } catch (Exception e) {
                     db.rollback();
+                    restoreInventory(p.getInventory(), snapshot);
                     throw e;
+
                 } finally {
                     db.setAutoCommit(true);
                 }
@@ -429,6 +597,7 @@ public final class OBELISKEconomy extends JavaPlugin {
             } else {
                 List<Integer> slots = new ArrayList<>();
                 List<String> ids = new ArrayList<>();
+
                 PlayerInventory inv = p.getInventory();
 
                 for (int i = 0; i < inv.getSize() && ids.size() < amount; i++) {
@@ -446,6 +615,7 @@ public final class OBELISKEconomy extends JavaPlugin {
                 }
 
                 ItemStack[] snapshot = inventorySnapshot(inv);
+
                 db.setAutoCommit(false);
 
                 try {
@@ -481,12 +651,14 @@ public final class OBELISKEconomy extends JavaPlugin {
                         Math.addExact(oldBalance, amount));
 
                     log(p.getName(), "Digital ES", amount, "DEPOSIT");
+
                     db.commit();
 
                 } catch (Exception e) {
                     db.rollback();
                     restoreInventory(inv, snapshot);
                     throw e;
+
                 } finally {
                     db.setAutoCommit(true);
                 }
@@ -500,6 +672,7 @@ public final class OBELISKEconomy extends JavaPlugin {
             try (PreparedStatement p = db.prepareStatement(
                 "SELECT time,actor,target,amount,type FROM transactions ORDER BY id DESC LIMIT 10"
             ); ResultSet r = p.executeQuery()) {
+
                 msg(sender, "Latest transactions:");
 
                 while (r.next()) {
@@ -592,12 +765,14 @@ public final class OBELISKEconomy extends JavaPlugin {
                 db.rollback();
                 restoreInventory(inv, snapshot);
                 throw e;
+
             } finally {
                 db.setAutoCommit(true);
             }
 
             msg(sender, "Bought " + amount + " Netherite Ingots for "
                 + price + " ES.");
+
             return true;
         }
 
@@ -641,12 +816,14 @@ public final class OBELISKEconomy extends JavaPlugin {
             db.rollback();
             restoreInventory(inv, snapshot);
             throw e;
+
         } finally {
             db.setAutoCommit(true);
         }
 
         msg(sender, "Sold " + amount + " Netherite Ingots for "
             + price + " ES.");
+
         return true;
     }
 
@@ -701,14 +878,17 @@ public final class OBELISKEconomy extends JavaPlugin {
 
             try {
                 treasury(next);
+
                 log(sender.getName(), "Central Bank",
                     Math.abs(next - old),
                     "ADMIN_TREASURY_" + action.toUpperCase(Locale.ROOT));
+
                 db.commit();
 
             } catch (Exception e) {
                 db.rollback();
                 throw e;
+
             } finally {
                 db.setAutoCommit(true);
             }
