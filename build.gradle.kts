@@ -1,7 +1,7 @@
 plugins { java }
 
 group = "net.obelisk"
-version = "1.2.0"
+version = "1.3.0"
 
 repositories {
     mavenCentral()
@@ -19,7 +19,7 @@ java {
 
 tasks.jar {
     archiveBaseName.set("OBELISKEconomy")
-    archiveVersion.set("1.0.0")
+    archiveVersion.set(project.version.toString())
     from(configurations.runtimeClasspath.get().map { if (it.isDirectory) it else zipTree(it) })
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE
 }
