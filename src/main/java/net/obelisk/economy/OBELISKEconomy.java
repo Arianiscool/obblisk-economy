@@ -18,6 +18,7 @@ import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.File;
 import java.sql.*;
+import java.time.LocalDate;
 import java.util.*;
 
 public final class OBELISKEconomy extends JavaPlugin implements Listener {
@@ -28,6 +29,7 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
     private static final long INITIAL_TREASURY = 500_000;
     private static final long NETHERITE_BUY_PRICE = 600;
     private static final long NETHERITE_SELL_PRICE = 500;
+    private static final int DAILY_NETHERITE_SELL_LIMIT = 2;
     private static final int MAX_PHYSICAL_TRANSACTION = 64;
     private static final int[] MENU_AMOUNTS = {1, 8, 16, 32, 64};
 
@@ -49,6 +51,7 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
                 s.executeUpdate("CREATE TABLE IF NOT EXISTS tokens (serial TEXT PRIMARY KEY, status TEXT NOT NULL, owner TEXT NOT NULL)");
                 s.executeUpdate("CREATE TABLE IF NOT EXISTS transactions (id INTEGER PRIMARY KEY AUTOINCREMENT, time TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, actor TEXT NOT NULL, target TEXT NOT NULL, amount INTEGER NOT NULL, type TEXT NOT NULL)");
                 s.executeUpdate("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value INTEGER NOT NULL)");
+                s.executeUpdate("CREATE TABLE IF NOT EXISTS daily_netherite_sales (uuid TEXT NOT NULL, sale_date TEXT NOT NULL, amount INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(uuid, sale_date))");
             }
 
             try (PreparedStatement p = db.prepareStatement(
@@ -129,6 +132,32 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
             "UPDATE settings SET value=? WHERE key='treasury'"
         )) {
             p.setLong(1, value);
+            p.executeUpdate();
+        }
+    }
+
+    private int netheriteSoldToday(UUID playerId) throws SQLException {
+        String today = LocalDate.now().toString(); // Uses the server's local timezone.
+        try (PreparedStatement p = db.prepareStatement(
+            "SELECT amount FROM daily_netherite_sales WHERE uuid=? AND sale_date=?"
+        )) {
+            p.setString(1, playerId.toString());
+            p.setString(2, today);
+            try (ResultSet r = p.executeQuery()) {
+                return r.next() ? r.getInt(1) : 0;
+            }
+        }
+    }
+
+    private void recordNetheriteSale(UUID playerId, int amount) throws SQLException {
+        String today = LocalDate.now().toString(); // Uses the server's local timezone.
+        try (PreparedStatement p = db.prepareStatement(
+            "INSERT INTO daily_netherite_sales(uuid,sale_date,amount) VALUES(?,?,?) " +
+            "ON CONFLICT(uuid,sale_date) DO UPDATE SET amount=amount+excluded.amount"
+        )) {
+            p.setString(1, playerId.toString());
+            p.setString(2, today);
+            p.setInt(3, amount);
             p.executeUpdate();
         }
     }
@@ -229,7 +258,7 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
             inv.setItem(13, menuItem(Material.NETHERITE_INGOT, "Buy Netherite",
                 "§7Price: §b600 ES each", "§7Click to buy one ingot."));
             inv.setItem(15, menuItem(Material.GOLD_INGOT, "Sell Netherite",
-                "§7Price: §b500 ES each", "§7Click to sell one ingot."));
+                "§7Price: §b500 ES each", "§7Daily limit: §e2 ingots per player", "§7Click to sell one ingot."));
             inv.setItem(22, menuItem(Material.BOOK, "Transaction History",
                 "§7View the latest transactions."));
             player.openInventory(inv);
@@ -561,6 +590,17 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
             return true;
         }
 
+        int soldToday = netheriteSoldToday(player.getUniqueId());
+        int remainingToday = DAILY_NETHERITE_SELL_LIMIT - soldToday;
+        if (remainingToday <= 0) {
+            msg(sender, "You have reached today's limit of 2 Netherite Ingots. Try again after midnight server time.");
+            return true;
+        }
+        if (amount > remainingToday) {
+            msg(sender, "You can sell only " + remainingToday + " more Netherite Ingot(s) today. Daily limit: 2.");
+            return true;
+        }
+
         int found = 0;
         for (ItemStack item : inv.getStorageContents()) {
             if (item != null && item.getType() == Material.NETHERITE_INGOT) found += item.getAmount();
@@ -582,6 +622,7 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
             long currentBalance = balance(player.getUniqueId(), player.getName());
             setBalance(player.getUniqueId(), player.getName(), Math.addExact(currentBalance, price));
             treasury(currentTreasury - price);
+            recordNetheriteSale(player.getUniqueId(), amount);
             log(player.getName(), "Central Bank", price, "NETHERITE_SELL");
             db.commit();
         } catch (Exception e) {
@@ -591,7 +632,8 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
         } finally {
             db.setAutoCommit(true);
         }
-        msg(sender, "Sold " + amount + " Netherite Ingots for " + price + " ES.");
+        msg(sender, "Sold " + amount + " Netherite Ingots for " + price + " ES. Daily limit used: "
+            + (soldToday + amount) + "/" + DAILY_NETHERITE_SELL_LIMIT + ".");
         return true;
     }
 
