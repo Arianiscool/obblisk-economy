@@ -1,9 +1,9 @@
 name: OBELISKEconomy
-version: 1.3.1
+version: 1.4.0
 main: net.obelisk.economy.OBELISKEconomy
 api-version: '26.3'
 author: OBELISK
-description: OBELISK EcoShards economy, player trading and auction house.
+description: OBELISK EcoShards economy, player trading, auction house and rented player market.
 
 commands:
   balance:
@@ -22,6 +22,9 @@ commands:
     description: Open the OBELISK Auction House.
     aliases: [auction, auctionhouse]
     usage: /ah [mine|sell|auction|cancel]
+  market:
+    description: Browse and manage rented OBELISK player-market stalls.
+    usage: /market [browse|stalls|rent|stock|release|help]
   mailbox:
     description: Open your OBELISK item delivery mailbox.
     aliases: [mail, deliveries]
