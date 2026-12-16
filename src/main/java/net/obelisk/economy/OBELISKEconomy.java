@@ -20,6 +20,8 @@ import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.File;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.sql.*;
 import java.time.LocalDate;
 import java.util.*;
@@ -74,7 +76,9 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
                 p.executeUpdate();
             }
 
+            createMarketTables();
             Bukkit.getPluginManager().registerEvents(this, this);
+            startAuctionTimer();
 
             getLogger().info("OBELISK Economy enabled with physical banknotes.");
 
@@ -87,6 +91,10 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
     @Override
     public void onDisable() {
         try {
+            Set<TradeSession> sessions = new HashSet<>(activeTrades.values());
+            for (TradeSession session : sessions) {
+                cancelTrade(session, "Server is stopping; trade cancelled and items returned.");
+            }
             if (db != null && !db.isClosed()) {
                 db.close();
             }
@@ -557,6 +565,12 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
                 "§7Convert your ES into a physical Paper note.",
                 "§7Choose the amount."));
 
+            inv.setItem(20, menuItem(Material.CHEST, "Auction House",
+                "§7Browse listings and place bids.",
+                "§eClick to open /ah."));
+            inv.setItem(21, menuItem(Material.EMERALD, "Player Trading",
+                "§7Trade items and ES with players.",
+                "§eUse /trade <player>."));
             inv.setItem(22, menuItem(Material.BOOK, "My History",
                 "§7View your own latest transactions."));
 
@@ -665,6 +679,13 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
                     }
 
                     case 17 -> openNoteAmountMenu(player);
+
+                    case 20 -> openAuctionMenu(player, 0, false);
+
+                    case 21 -> {
+                        player.closeInventory();
+                        msg(player, "Use /trade <player> to request a trade.");
+                    }
 
                     case 22 -> {
                         player.closeInventory();
@@ -819,6 +840,14 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
                 msg(to, "Received " + amount + " ES from " + from.getName() + ".");
 
                 return true;
+            }
+
+            if (command.getName().equalsIgnoreCase("trade")) {
+                return tradeCommand(sender, args);
+            }
+
+            if (command.getName().equalsIgnoreCase("ah")) {
+                return auctionCommand(sender, args);
             }
 
             if (command.getName().equalsIgnoreCase("es")) {
@@ -1346,4 +1375,914 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
 
         return true;
     }
+
+    // ========================= TRADING + AUCTION HOUSE =========================
+
+    private static final long AUCTION_DURATION_MS = 24L * 60L * 60L * 1000L;
+    private static final long ANTI_SNIPE_MS = 2L * 60L * 1000L;
+    private static final int AUCTION_PAGE_SIZE = 28;
+    private static final int[] AUCTION_SLOTS = {
+        10,11,12,13,14,15,16,19,20,21,22,23,24,25,
+        28,29,30,31,32,33,34,37,38,39,40,41,42,43
+    };
+
+    private final Map<UUID, TradeSession> activeTrades = new HashMap<>();
+    private final Map<UUID, UUID> tradeRequests = new HashMap<>();
+
+    private static final class TradeSession {
+        final Player first;
+        final Player second;
+        final ItemStack[][] items = new ItemStack[2][7];
+        final long[] es = new long[2];
+        final boolean[] confirmed = new boolean[2];
+        final Inventory[] views = new Inventory[2];
+
+        TradeSession(Player first, Player second) {
+            this.first = first;
+            this.second = second;
+        }
+
+        int side(Player player) {
+            return first.getUniqueId().equals(player.getUniqueId()) ? 0 : 1;
+        }
+
+        Player player(int side) {
+            return side == 0 ? first : second;
+        }
+    }
+
+    private static final class TradeHolder implements InventoryHolder {
+        final TradeSession session;
+        final int side;
+        Inventory inventory;
+
+        TradeHolder(TradeSession session, int side) {
+            this.session = session;
+            this.side = side;
+        }
+
+        @Override
+        public Inventory getInventory() {
+            return inventory;
+        }
+    }
+
+    private static final class AuctionHolder implements InventoryHolder {
+        final int page;
+        final boolean mine;
+        final Map<Integer, Long> listingIds = new HashMap<>();
+        Inventory inventory;
+
+        AuctionHolder(int page, boolean mine) {
+            this.page = page;
+            this.mine = mine;
+        }
+
+        @Override
+        public Inventory getInventory() {
+            return inventory;
+        }
+    }
+
+    private byte[] serializeItem(ItemStack item) throws Exception {
+        try (java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+             org.bukkit.util.io.BukkitObjectOutputStream out =
+                 new org.bukkit.util.io.BukkitObjectOutputStream(bytes)) {
+            out.writeObject(item.clone());
+            out.flush();
+            return bytes.toByteArray();
+        }
+    }
+
+    private ItemStack deserializeItem(byte[] bytes) throws Exception {
+        try (java.io.ByteArrayInputStream input = new java.io.ByteArrayInputStream(bytes);
+             org.bukkit.util.io.BukkitObjectInputStream in =
+                 new org.bukkit.util.io.BukkitObjectInputStream(input)) {
+            Object value = in.readObject();
+            if (!(value instanceof ItemStack item) || item.getType().isAir()) {
+                throw new IllegalStateException("Invalid stored auction item");
+            }
+            return item;
+        }
+    }
+
+    private void createMarketTables() throws SQLException {
+        try (Statement s = db.createStatement()) {
+            s.executeUpdate("CREATE TABLE IF NOT EXISTS auction_listings (" +
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, seller_uuid TEXT NOT NULL, " +
+                "seller_name TEXT NOT NULL, item BLOB NOT NULL, mode TEXT NOT NULL, " +
+                "price INTEGER NOT NULL, current_bid INTEGER NOT NULL DEFAULT 0, " +
+                "bidder_uuid TEXT, bidder_name TEXT, ends_at INTEGER NOT NULL, " +
+                "status TEXT NOT NULL DEFAULT 'ACTIVE', created_at INTEGER NOT NULL)");
+            s.executeUpdate("CREATE INDEX IF NOT EXISTS auction_status_end ON auction_listings(status,ends_at)");
+            s.executeUpdate("CREATE TABLE IF NOT EXISTS item_mail (" +
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, player_uuid TEXT NOT NULL, " +
+                "item BLOB NOT NULL, reason TEXT NOT NULL, created_at INTEGER NOT NULL)");
+        }
+    }
+
+    private void startAuctionTimer() {
+        Bukkit.getScheduler().runTaskTimer(this, () -> {
+            try {
+                processExpiredAuctions();
+            } catch (Exception e) {
+                getLogger().warning("Auction expiry processing failed: " + e.getMessage());
+            }
+        }, 20L, 20L * 20L);
+    }
+
+    private void giveOrMail(Player player, ItemStack item, String reason) throws Exception {
+        Map<Integer, ItemStack> leftovers = player.getInventory().addItem(item.clone());
+        for (ItemStack leftover : leftovers.values()) {
+            player.getWorld().dropItemNaturally(player.getLocation(), leftover);
+        }
+        msg(player, reason);
+    }
+
+    private void addItemMail(UUID playerId, ItemStack item, String reason) throws Exception {
+        try (PreparedStatement p = db.prepareStatement(
+            "INSERT INTO item_mail(player_uuid,item,reason,created_at) VALUES(?,?,?,?)")) {
+            p.setString(1, playerId.toString());
+            p.setBytes(2, serializeItem(item));
+            p.setString(3, reason);
+            p.setLong(4, System.currentTimeMillis());
+            p.executeUpdate();
+        }
+    }
+
+    private void deliverItemMail(Player player) {
+        try (PreparedStatement p = db.prepareStatement(
+            "SELECT id,item,reason FROM item_mail WHERE player_uuid=? ORDER BY id")) {
+            p.setString(1, player.getUniqueId().toString());
+            try (ResultSet r = p.executeQuery()) {
+                List<Long> delivered = new ArrayList<>();
+                Map<Long, byte[]> remaining = new LinkedHashMap<>();
+                Map<Long, String> reasons = new HashMap<>();
+                while (r.next()) {
+                    long id = r.getLong("id");
+                    ItemStack item = deserializeItem(r.getBytes("item"));
+                    Map<Integer, ItemStack> leftovers = player.getInventory().addItem(item);
+                    if (leftovers.isEmpty()) {
+                        delivered.add(id);
+                        reasons.put(id, r.getString("reason"));
+                    } else {
+                        ItemStack left = leftovers.values().iterator().next();
+                        remaining.put(id, serializeItem(left));
+                    }
+                }
+                for (long id : delivered) {
+                    try (PreparedStatement d = db.prepareStatement("DELETE FROM item_mail WHERE id=?")) {
+                        d.setLong(1, id);
+                        d.executeUpdate();
+                    }
+                }
+                for (Map.Entry<Long, byte[]> entry : remaining.entrySet()) {
+                    try (PreparedStatement u = db.prepareStatement("UPDATE item_mail SET item=? WHERE id=?")) {
+                        u.setBytes(1, entry.getValue());
+                        u.setLong(2, entry.getKey());
+                        u.executeUpdate();
+                    }
+                }
+                if (!delivered.isEmpty()) {
+                    msg(player, "You received " + delivered.size() +
+                        " item delivery/deliveries from the OBELISK marketplace.");
+                }
+                if (!remaining.isEmpty()) {
+                    msg(player, "Your item mailbox still has deliveries. Make inventory space and relog.");
+                }
+            }
+        } catch (Exception e) {
+            getLogger().warning("Could not deliver item mailbox for " + player.getName() + ": " + e.getMessage());
+        }
+    }
+
+    @EventHandler
+    public void onPlayerJoin(org.bukkit.event.player.PlayerJoinEvent event) {
+        Bukkit.getScheduler().runTaskLater(this, () -> deliverItemMail(event.getPlayer()), 20L);
+    }
+
+    @EventHandler
+    public void onPlayerQuit(org.bukkit.event.player.PlayerQuitEvent event) {
+        TradeSession session = activeTrades.get(event.getPlayer().getUniqueId());
+        if (session != null) cancelTrade(session, "Trade cancelled because a player disconnected.");
+        tradeRequests.remove(event.getPlayer().getUniqueId());
+        tradeRequests.values().removeIf(id -> id.equals(event.getPlayer().getUniqueId()));
+    }
+
+    private boolean tradeCommand(CommandSender sender, String[] args) throws Exception {
+        if (!(sender instanceof Player player)) {
+            msg(sender, "Players only.");
+            return true;
+        }
+
+        if (args.length == 0) {
+            TradeSession current = activeTrades.get(player.getUniqueId());
+            if (current == null) {
+                msg(player, "Usage: /trade <player>, /trade accept, /trade es <amount>, /trade cancel");
+            } else {
+                openTradeViews(current);
+            }
+            return true;
+        }
+
+        if (args[0].equalsIgnoreCase("accept")) {
+            UUID requesterId = tradeRequests.remove(player.getUniqueId());
+            Player requester = requesterId == null ? null : Bukkit.getPlayer(requesterId);
+            if (requester == null || !requester.isOnline()) {
+                msg(player, "You have no pending trade request.");
+                return true;
+            }
+            if (activeTrades.containsKey(player.getUniqueId()) || activeTrades.containsKey(requester.getUniqueId())) {
+                msg(player, "One of you is already trading.");
+                return true;
+            }
+            TradeSession session = new TradeSession(requester, player);
+            activeTrades.put(requester.getUniqueId(), session);
+            activeTrades.put(player.getUniqueId(), session);
+            msg(requester, player.getName() + " accepted your trade request.");
+            openTradeViews(session);
+            return true;
+        }
+
+        if (args[0].equalsIgnoreCase("cancel")) {
+            TradeSession session = activeTrades.get(player.getUniqueId());
+            if (session == null) msg(player, "You are not in a trade.");
+            else cancelTrade(session, "Trade cancelled.");
+            return true;
+        }
+
+        if (args[0].equalsIgnoreCase("es")) {
+            if (args.length != 2) {
+                msg(player, "Usage: /trade es <amount>");
+                return true;
+            }
+            TradeSession session = activeTrades.get(player.getUniqueId());
+            if (session == null) {
+                msg(player, "You are not in a trade.");
+                return true;
+            }
+            long amount = Long.parseLong(args[1]);
+            if (amount < 0 || amount > 1_000_000_000L) {
+                msg(player, "Enter an amount from 0 to 1,000,000,000 ES.");
+                return true;
+            }
+            if (balance(player.getUniqueId(), player.getName()) < amount) {
+                msg(player, "You do not currently have that much ES.");
+                return true;
+            }
+            int side = session.side(player);
+            session.es[side] = amount;
+            resetTradeConfirmations(session);
+            updateTradeViews(session);
+            msg(player, "Your trade offer is now " + amount + " ES.");
+            return true;
+        }
+
+        if (args.length != 1) {
+            msg(player, "Usage: /trade <player>");
+            return true;
+        }
+
+        Player target = Bukkit.getPlayerExact(args[0]);
+        if (target == null || target.equals(player)) {
+            msg(player, "Choose another player who is online.");
+            return true;
+        }
+        if (activeTrades.containsKey(player.getUniqueId()) || activeTrades.containsKey(target.getUniqueId())) {
+            msg(player, "One of you is already trading.");
+            return true;
+        }
+        tradeRequests.put(target.getUniqueId(), player.getUniqueId());
+        msg(player, "Trade request sent to " + target.getName() + ".");
+        msg(target, player.getName() + " wants to trade. Type /trade accept to accept.");
+        return true;
+    }
+
+    private void openTradeViews(TradeSession session) {
+        for (int side = 0; side < 2; side++) {
+            TradeHolder holder = new TradeHolder(session, side);
+            Inventory view = Bukkit.createInventory(holder, 54, "§8OBELISK Player Trade");
+            holder.inventory = view;
+            session.views[side] = view;
+            session.player(side).openInventory(view);
+        }
+        updateTradeViews(session);
+    }
+
+    private int ownTradeSlot(int side, int index) {
+        return (side == 0 ? 10 : 28) + index;
+    }
+
+    private int otherTradeSlot(int side, int index) {
+        return (side == 0 ? 28 : 10) + index;
+    }
+
+    private void updateTradeViews(TradeSession session) {
+        for (int side = 0; side < 2; side++) {
+            Inventory view = session.views[side];
+            if (view == null) continue;
+            view.clear();
+            int other = 1 - side;
+            view.setItem(4, menuItem(Material.GOLD_INGOT, "Trade with " + session.player(other).getName(),
+                "§7Your ES offer: §b" + session.es[side] + " ES",
+                "§7Their ES offer: §b" + session.es[other] + " ES",
+                "§7Both players must confirm."));
+            for (int i = 0; i < 7; i++) {
+                if (session.items[side][i] != null) view.setItem(ownTradeSlot(side, i), session.items[side][i].clone());
+                if (session.items[other][i] != null) view.setItem(otherTradeSlot(side, i), session.items[other][i].clone());
+            }
+            view.setItem(45, menuItem(Material.BARRIER, "Cancel Trade", "§cCancel and return your offered items."));
+            view.setItem(49, menuItem(
+                session.confirmed[side] ? Material.LIME_DYE : Material.GREEN_WOOL,
+                session.confirmed[side] ? "Confirmed" : "Confirm Trade",
+                "§7Your confirmation: " + (session.confirmed[side] ? "§aYES" : "§cNO"),
+                "§7Their confirmation: " + (session.confirmed[other] ? "§aYES" : "§cNO"),
+                "§eClick when your offer is ready."));
+            view.setItem(53, menuItem(Material.PAPER, "Offer ES",
+                "§7Use §f/trade es <amount>§7 to set your ES offer.",
+                "§7Use /trade es 0 to remove it."));
+        }
+    }
+
+    private void resetTradeConfirmations(TradeSession session) {
+        session.confirmed[0] = false;
+        session.confirmed[1] = false;
+    }
+
+    @EventHandler
+    public void onTradeInventoryClick(InventoryClickEvent event) {
+        if (!(event.getWhoClicked() instanceof Player player)) return;
+        if (!(event.getView().getTopInventory().getHolder() instanceof TradeHolder holder)) return;
+        event.setCancelled(true);
+        TradeSession session = holder.session;
+        if (activeTrades.get(player.getUniqueId()) != session) return;
+        int side = holder.side;
+        int raw = event.getRawSlot();
+        if (raw < 0) return;
+
+        if (event.getClickedInventory() == event.getView().getTopInventory()) {
+            if (raw == 45) {
+                cancelTrade(session, "Trade cancelled.");
+                return;
+            }
+            if (raw == 49) {
+                if (session.confirmed[side]) {
+                    session.confirmed[side] = false;
+                    updateTradeViews(session);
+                    return;
+                }
+                session.confirmed[side] = true;
+                updateTradeViews(session);
+                if (session.confirmed[0] && session.confirmed[1]) {
+                    try {
+                        completeTrade(session);
+                    } catch (Exception e) {
+                        getLogger().warning("Trade completion failed: " + e.getMessage());
+                        msg(session.first, "Trade could not complete. Your items remain in the trade.");
+                        msg(session.second, "Trade could not complete. Your items remain in the trade.");
+                        resetTradeConfirmations(session);
+                        updateTradeViews(session);
+                    }
+                }
+                return;
+            }
+            int ownBase = side == 0 ? 10 : 28;
+            if (raw >= ownBase && raw < ownBase + 7) {
+                int index = raw - ownBase;
+                ItemStack offered = session.items[side][index];
+                if (offered != null) {
+                    Map<Integer, ItemStack> left = player.getInventory().addItem(offered.clone());
+                    for (ItemStack stack : left.values()) {
+                        player.getWorld().dropItemNaturally(player.getLocation(), stack);
+                    }
+                    session.items[side][index] = null;
+                    resetTradeConfirmations(session);
+                    updateTradeViews(session);
+                }
+            }
+            return;
+        }
+
+        if (event.getClickedInventory() == player.getInventory()
+            && event.getClick().isLeftClick() && raw >= 54) {
+            ItemStack clicked = event.getCurrentItem();
+            if (clicked == null || clicked.getType().isAir()) return;
+            for (int i = 0; i < 7; i++) {
+                if (session.items[side][i] == null) {
+                    session.items[side][i] = clicked.clone();
+                    event.setCurrentItem(null);
+                    resetTradeConfirmations(session);
+                    updateTradeViews(session);
+                    return;
+                }
+            }
+            msg(player, "Your trade offer has no empty item slots.");
+        }
+    }
+
+    @EventHandler
+    public void onTradeInventoryDrag(org.bukkit.event.inventory.InventoryDragEvent event) {
+        if (event.getView().getTopInventory().getHolder() instanceof TradeHolder) {
+            event.setCancelled(true);
+        }
+    }
+
+    private void completeTrade(TradeSession session) throws Exception {
+        Player first = session.first;
+        Player second = session.second;
+        long firstBalance = balance(first.getUniqueId(), first.getName());
+        long secondBalance = balance(second.getUniqueId(), second.getName());
+        if (firstBalance < session.es[0] || secondBalance < session.es[1]) {
+            throw new IllegalStateException("A player no longer has enough ES for their offer.");
+        }
+
+        ItemStack[] firstSnapshot = inventorySnapshot(first.getInventory());
+        ItemStack[] secondSnapshot = inventorySnapshot(second.getInventory());
+        List<ItemStack> firstLeftovers = new ArrayList<>();
+        List<ItemStack> secondLeftovers = new ArrayList<>();
+
+        db.setAutoCommit(false);
+        try {
+            setBalance(first.getUniqueId(), first.getName(),
+                Math.addExact(firstBalance - session.es[0], session.es[1]));
+            setBalance(second.getUniqueId(), second.getName(),
+                Math.addExact(secondBalance - session.es[1], session.es[0]));
+
+            for (ItemStack item : session.items[0]) {
+                if (item != null) {
+                    Map<Integer, ItemStack> left = second.getInventory().addItem(item.clone());
+                    secondLeftovers.addAll(left.values());
+                }
+            }
+            for (ItemStack item : session.items[1]) {
+                if (item != null) {
+                    Map<Integer, ItemStack> left = first.getInventory().addItem(item.clone());
+                    firstLeftovers.addAll(left.values());
+                }
+            }
+            log(first.getName(), second.getName(), session.es[0], "TRADE_ES_OFFER");
+            log(second.getName(), first.getName(), session.es[1], "TRADE_ES_OFFER");
+            db.commit();
+        } catch (Exception e) {
+            db.rollback();
+            restoreInventory(first.getInventory(), firstSnapshot);
+            restoreInventory(second.getInventory(), secondSnapshot);
+            throw e;
+        } finally {
+            db.setAutoCommit(true);
+        }
+
+        session.items[0] = new ItemStack[7];
+        session.items[1] = new ItemStack[7];
+        session.es[0] = 0;
+        session.es[1] = 0;
+        for (ItemStack item : firstLeftovers) {
+            first.getWorld().dropItemNaturally(first.getLocation(), item);
+        }
+        for (ItemStack item : secondLeftovers) {
+            second.getWorld().dropItemNaturally(second.getLocation(), item);
+        }
+        activeTrades.remove(first.getUniqueId());
+        activeTrades.remove(second.getUniqueId());
+        first.closeInventory();
+        second.closeInventory();
+        msg(first, "Trade completed successfully.");
+        msg(second, "Trade completed successfully.");
+    }
+
+    private void cancelTrade(TradeSession session, String reason) {
+        for (int side = 0; side < 2; side++) {
+            Player player = session.player(side);
+            for (ItemStack item : session.items[side]) {
+                if (item == null) continue;
+                Map<Integer, ItemStack> left = player.getInventory().addItem(item.clone());
+                for (ItemStack stack : left.values()) {
+                    if (player.isOnline()) player.getWorld().dropItemNaturally(player.getLocation(), stack);
+                    else {
+                        try { addItemMail(player.getUniqueId(), stack, "Cancelled trade return"); }
+                        catch (Exception e) { getLogger().severe("Could not save cancelled trade item: " + e.getMessage()); }
+                    }
+                }
+            }
+            session.items[side] = new ItemStack[7];
+            if (player.isOnline()) {
+                player.closeInventory();
+                msg(player, reason);
+            }
+            activeTrades.remove(player.getUniqueId());
+        }
+    }
+
+    private boolean auctionCommand(CommandSender sender, String[] args) throws Exception {
+        if (!(sender instanceof Player player)) {
+            msg(sender, "Players only.");
+            return true;
+        }
+        if (args.length == 0) {
+            openAuctionMenu(player, 0, false);
+            return true;
+        }
+        String sub = args[0].toLowerCase(Locale.ROOT);
+        if (sub.equals("mine")) {
+            openAuctionMenu(player, 0, true);
+            return true;
+        }
+        if (sub.equals("cancel")) {
+            if (args.length != 2) {
+                msg(player, "Usage: /ah cancel <listing-id>");
+                return true;
+            }
+            cancelAuction(player, Long.parseLong(args[1]));
+            return true;
+        }
+        if (sub.equals("sell") || sub.equals("auction")) {
+            if (args.length != 2) {
+                msg(player, "Usage: /ah sell <price> OR /ah auction <starting-bid>");
+                return true;
+            }
+            long price = Long.parseLong(args[1]);
+            if (price < 1 || price > 1_000_000_000L) {
+                msg(player, "Enter a price from 1 to 1,000,000,000 ES.");
+                return true;
+            }
+            ItemStack hand = player.getInventory().getItemInMainHand();
+            if (hand == null || hand.getType().isAir()) {
+                msg(player, "Hold the item you want to list in your main hand.");
+                return true;
+            }
+            ItemStack listed = hand.clone();
+            byte[] encoded = serializeItem(listed);
+            long end = System.currentTimeMillis() + AUCTION_DURATION_MS;
+            try (PreparedStatement p = db.prepareStatement(
+                "INSERT INTO auction_listings(seller_uuid,seller_name,item,mode,price,current_bid,ends_at,status,created_at) " +
+                "VALUES(?,?,?,?,?,0,?,'ACTIVE',?)")) {
+                p.setString(1, player.getUniqueId().toString());
+                p.setString(2, player.getName());
+                p.setBytes(3, encoded);
+                p.setString(4, sub.equals("sell") ? "FIXED" : "BID");
+                p.setLong(5, price);
+                p.setLong(6, end);
+                p.setLong(7, System.currentTimeMillis());
+                p.executeUpdate();
+            }
+            player.getInventory().setItemInMainHand(null);
+            log(player.getName(), "Auction House", price, sub.equals("sell") ? "AUCTION_LIST" : "BID_LIST");
+            msg(player, "Listed " + listed.getAmount() + "x " + listed.getType() +
+                " for " + price + " ES. Listing expires in 24 hours.");
+            return true;
+        }
+        if (sub.equals("help")) {
+            msg(player, "/ah | /ah mine | /ah sell <price> | /ah auction <starting-bid> | /ah cancel <id>");
+            return true;
+        }
+        msg(player, "Use /ah, /ah mine, /ah sell <price>, /ah auction <starting-bid>, or /ah cancel <id>.");
+        return true;
+    }
+
+    private void openAuctionMenu(Player player, int page, boolean mine) {
+        try {
+            AuctionHolder holder = new AuctionHolder(Math.max(0, page), mine);
+            Inventory inv = Bukkit.createInventory(holder, 54,
+                mine ? "§8OBELISK Your Listings" : "§8OBELISK Auction House");
+            holder.inventory = inv;
+            String sql = "SELECT id,item,mode,price,current_bid,bidder_name,ends_at,seller_name " +
+                "FROM auction_listings WHERE status='ACTIVE' " +
+                (mine ? "AND seller_uuid=? " : "") +
+                "ORDER BY id DESC LIMIT ? OFFSET ?";
+            try (PreparedStatement p = db.prepareStatement(sql)) {
+                int index = 1;
+                if (mine) p.setString(index++, player.getUniqueId().toString());
+                p.setInt(index++, AUCTION_PAGE_SIZE);
+                p.setInt(index, page * AUCTION_PAGE_SIZE);
+                try (ResultSet r = p.executeQuery()) {
+                    int slotIndex = 0;
+                    while (r.next() && slotIndex < AUCTION_SLOTS.length) {
+                        long id = r.getLong("id");
+                        ItemStack display = deserializeItem(r.getBytes("item"));
+                        ItemMeta meta = display.getItemMeta();
+                        List<String> lore = meta.hasLore() && meta.getLore() != null
+                            ? new ArrayList<>(meta.getLore()) : new ArrayList<>();
+                        lore.add("§8----------------");
+                        lore.add("§7Seller: §f" + r.getString("seller_name"));
+                        String mode = r.getString("mode");
+                        if (mode.equals("FIXED")) {
+                            lore.add("§7Buy price: §b" + r.getLong("price") + " ES");
+                            lore.add("§eClick to buy");
+                        } else {
+                            lore.add("§7Starting bid: §b" + r.getLong("price") + " ES");
+                            lore.add("§7Current bid: §b" + r.getLong("current_bid") + " ES");
+                            String bidder = r.getString("bidder_name");
+                            lore.add("§7Highest bidder: §f" + (bidder == null ? "None" : bidder));
+                            lore.add("§eClick to place next bid");
+                        }
+                        lore.add("§7Time left: §f" + formatTimeLeft(r.getLong("ends_at")));
+                        meta.setLore(lore);
+                        display.setItemMeta(meta);
+                        int slot = AUCTION_SLOTS[slotIndex++];
+                        inv.setItem(slot, display);
+                        holder.listingIds.put(slot, id);
+                    }
+                }
+            }
+            inv.setItem(45, menuItem(Material.ARROW, "Previous Page"));
+            inv.setItem(49, menuItem(Material.BOOK, mine ? "All Listings" : "My Listings",
+                mine ? "§7Return to all active listings." : "§7View your active listings."));
+            inv.setItem(53, menuItem(Material.ARROW, "Next Page"));
+            inv.setItem(47, menuItem(Material.WRITABLE_BOOK, "Create Listing",
+                "§7Hold an item and use:",
+                "§f/ah sell <price>",
+                "§f/ah auction <starting-bid>"));
+            inv.setItem(51, menuItem(Material.CLOCK, "Auction Rules",
+                "§724-hour listings",
+                "§75% seller fee on completed sales",
+                "§75% minimum bid increase",
+                "§72-minute anti-sniping extension",
+                "§7Cancel only when there are no bids."));
+            player.openInventory(inv);
+        } catch (Exception e) {
+            getLogger().warning("Could not open auction house: " + e.getMessage());
+            msg(player, "Could not open the Auction House.");
+        }
+    }
+
+    private String formatTimeLeft(long end) {
+        long seconds = Math.max(0, (end - System.currentTimeMillis()) / 1000L);
+        long hours = seconds / 3600;
+        long minutes = (seconds % 3600) / 60;
+        return hours + "h " + minutes + "m";
+    }
+
+    @EventHandler
+    public void onAuctionMenuClick(InventoryClickEvent event) {
+        if (!(event.getWhoClicked() instanceof Player player)) return;
+        if (!(event.getView().getTopInventory().getHolder() instanceof AuctionHolder holder)) return;
+        event.setCancelled(true);
+        if (event.getClickedInventory() != event.getView().getTopInventory()) return;
+        int slot = event.getRawSlot();
+        if (slot == 45) {
+            openAuctionMenu(player, Math.max(0, holder.page - 1), holder.mine);
+        } else if (slot == 53) {
+            openAuctionMenu(player, holder.page + 1, holder.mine);
+        } else if (slot == 49) {
+            openAuctionMenu(player, 0, !holder.mine);
+        } else if (slot == 47) {
+            player.closeInventory();
+            msg(player, "Hold an item, then use /ah sell <price> or /ah auction <starting-bid>.");
+        } else if (holder.listingIds.containsKey(slot)) {
+            long id = holder.listingIds.get(slot);
+            player.closeInventory();
+            try {
+                if (holder.mine) cancelAuction(player, id);
+                else purchaseOrBid(player, id);
+            } catch (Exception e) {
+                getLogger().warning("Auction action failed: " + e.getMessage());
+                msg(player, "That auction action could not be completed: " + e.getMessage());
+            }
+            openAuctionMenu(player, holder.page, holder.mine);
+        }
+    }
+
+    private long feeFor(long amount) {
+        return Math.addExact(amount, 19L) / 20L;
+    }
+
+    private void purchaseOrBid(Player buyer, long listingId) throws Exception {
+        String mode;
+        UUID sellerId;
+        String sellerName;
+        long price;
+        long currentBid;
+        String bidderId;
+        long endsAt;
+        byte[] itemBytes;
+        try (PreparedStatement p = db.prepareStatement(
+            "SELECT seller_uuid,seller_name,item,mode,price,current_bid,bidder_uuid,ends_at " +
+            "FROM auction_listings WHERE id=? AND status='ACTIVE'")) {
+            p.setLong(1, listingId);
+            try (ResultSet r = p.executeQuery()) {
+                if (!r.next()) {
+                    msg(buyer, "That listing is no longer available.");
+                    return;
+                }
+                sellerId = UUID.fromString(r.getString("seller_uuid"));
+                sellerName = r.getString("seller_name");
+                itemBytes = r.getBytes("item");
+                mode = r.getString("mode");
+                price = r.getLong("price");
+                currentBid = r.getLong("current_bid");
+                bidderId = r.getString("bidder_uuid");
+                endsAt = r.getLong("ends_at");
+            }
+        }
+        if (sellerId.equals(buyer.getUniqueId())) {
+            msg(buyer, "You cannot buy or bid on your own listing.");
+            return;
+        }
+        if (endsAt <= System.currentTimeMillis()) {
+            processExpiredAuctions();
+            msg(buyer, "That listing has expired.");
+            return;
+        }
+
+        if (mode.equals("FIXED")) {
+            long buyerBalance = balance(buyer.getUniqueId(), buyer.getName());
+            if (buyerBalance < price) {
+                msg(buyer, "You need " + price + " ES to buy this listing.");
+                return;
+            }
+            long fee = feeFor(price);
+            long sellerGets = price - fee;
+            db.setAutoCommit(false);
+            try {
+                setBalance(buyer.getUniqueId(), buyer.getName(), buyerBalance - price);
+                long sellerBalance = balance(sellerId, sellerName);
+                setBalance(sellerId, sellerName, Math.addExact(sellerBalance, sellerGets));
+                treasury(Math.addExact(treasury(), fee));
+                addItemMail(buyer.getUniqueId(), deserializeItem(itemBytes), "Auction purchase");
+                try (PreparedStatement u = db.prepareStatement(
+                    "UPDATE auction_listings SET status='SOLD' WHERE id=? AND status='ACTIVE'")) {
+                    u.setLong(1, listingId);
+                    if (u.executeUpdate() != 1) throw new IllegalStateException("Listing was already sold.");
+                }
+                log(buyer.getName(), sellerName, price, "AUCTION_BUY");
+                log(sellerName, "Central Bank", fee, "AUCTION_FEE");
+                db.commit();
+            } catch (Exception e) {
+                db.rollback();
+                throw e;
+            } finally {
+                db.setAutoCommit(true);
+            }
+            msg(buyer, "Purchase successful. Your item will be delivered to your inventory.");
+            Player seller = Bukkit.getPlayer(sellerId);
+            if (seller != null) msg(seller, "Your auction item sold for " + price + " ES. Fee: " + fee + " ES.");
+            deliverItemMail(buyer);
+            return;
+        }
+
+        long minimum = currentBid == 0 ? price : Math.max(price, currentBid + Math.max(1, feeFor(currentBid)));
+        long buyerBalance = balance(buyer.getUniqueId(), buyer.getName());
+        if (buyerBalance < minimum) {
+            msg(buyer, "You need at least " + minimum + " ES for the next bid.");
+            return;
+        }
+        db.setAutoCommit(false);
+        try {
+            setBalance(buyer.getUniqueId(), buyer.getName(), buyerBalance - minimum);
+            if (bidderId != null) {
+                UUID previousId = UUID.fromString(bidderId);
+                String previousName;
+                try (PreparedStatement q = db.prepareStatement("SELECT name FROM accounts WHERE uuid=?")) {
+                    q.setString(1, bidderId);
+                    try (ResultSet r = q.executeQuery()) {
+                        previousName = r.next() ? r.getString(1) : "Previous bidder";
+                    }
+                }
+                long previousBalance = balance(previousId, previousName);
+                setBalance(previousId, previousName, Math.addExact(previousBalance, currentBid));
+            }
+            long newEnd = endsAt - System.currentTimeMillis() <= ANTI_SNIPE_MS
+                ? endsAt + ANTI_SNIPE_MS : endsAt;
+            try (PreparedStatement u = db.prepareStatement(
+                "UPDATE auction_listings SET current_bid=?,bidder_uuid=?,bidder_name=?,ends_at=? " +
+                "WHERE id=? AND status='ACTIVE'")) {
+                u.setLong(1, minimum);
+                u.setString(2, buyer.getUniqueId().toString());
+                u.setString(3, buyer.getName());
+                u.setLong(4, newEnd);
+                u.setLong(5, listingId);
+                if (u.executeUpdate() != 1) throw new IllegalStateException("Listing is no longer active.");
+            }
+            log(buyer.getName(), sellerName, minimum, "AUCTION_BID");
+            db.commit();
+        } catch (Exception e) {
+            db.rollback();
+            throw e;
+        } finally {
+            db.setAutoCommit(true);
+        }
+        msg(buyer, "Bid placed: " + minimum + " ES. Your ES is held until you are outbid or the auction ends.");
+        if (bidderId != null) {
+            Player previous = Bukkit.getPlayer(UUID.fromString(bidderId));
+            if (previous != null) msg(previous, "You have been outbid on listing #" + listingId + ". Your ES was refunded.");
+        }
+    }
+
+    private void processExpiredAuctions() throws Exception {
+        List<Long> expired = new ArrayList<>();
+        try (PreparedStatement p = db.prepareStatement(
+            "SELECT id FROM auction_listings WHERE status='ACTIVE' AND ends_at<=?")) {
+            p.setLong(1, System.currentTimeMillis());
+            try (ResultSet r = p.executeQuery()) {
+                while (r.next()) expired.add(r.getLong(1));
+            }
+        }
+        for (long id : expired) settleExpiredAuction(id);
+    }
+
+    private void settleExpiredAuction(long id) throws Exception {
+        db.setAutoCommit(false);
+        try {
+            String sellerUuid;
+            String sellerName;
+            byte[] itemBytes;
+            long bid;
+            String bidderUuid;
+            String bidderName;
+            try (PreparedStatement p = db.prepareStatement(
+                "SELECT seller_uuid,seller_name,item,current_bid,bidder_uuid,bidder_name " +
+                "FROM auction_listings WHERE id=? AND status='ACTIVE' AND ends_at<=?")) {
+                p.setLong(1, id);
+                p.setLong(2, System.currentTimeMillis());
+                try (ResultSet r = p.executeQuery()) {
+                    if (!r.next()) {
+                        db.rollback();
+                        return;
+                    }
+                    sellerUuid = r.getString("seller_uuid");
+                    sellerName = r.getString("seller_name");
+                    itemBytes = r.getBytes("item");
+                    bid = r.getLong("current_bid");
+                    bidderUuid = r.getString("bidder_uuid");
+                    bidderName = r.getString("bidder_name");
+                }
+            }
+
+            if (bidderUuid == null) {
+                addItemMail(UUID.fromString(sellerUuid), deserializeItem(itemBytes), "Expired auction return");
+                try (PreparedStatement u = db.prepareStatement(
+                    "UPDATE auction_listings SET status='EXPIRED' WHERE id=?")) {
+                    u.setLong(1, id);
+                    u.executeUpdate();
+                }
+                Player seller = Bukkit.getPlayer(UUID.fromString(sellerUuid));
+                if (seller != null) msg(seller, "Your auction #" + id + " expired without bids. The item is in your delivery mailbox.");
+            } else {
+                long fee = feeFor(bid);
+                long sellerGets = bid - fee;
+                UUID sellerId = UUID.fromString(sellerUuid);
+                long sellerBalance = balance(sellerId, sellerName);
+                setBalance(sellerId, sellerName, Math.addExact(sellerBalance, sellerGets));
+                treasury(Math.addExact(treasury(), fee));
+                addItemMail(UUID.fromString(bidderUuid), deserializeItem(itemBytes), "Won auction");
+                try (PreparedStatement u = db.prepareStatement(
+                    "UPDATE auction_listings SET status='SOLD' WHERE id=?")) {
+                    u.setLong(1, id);
+                    u.executeUpdate();
+                }
+                log(bidderName, sellerName, bid, "AUCTION_WON");
+                log(sellerName, "Central Bank", fee, "AUCTION_FEE");
+                Player seller = Bukkit.getPlayer(sellerId);
+                Player winner = Bukkit.getPlayer(UUID.fromString(bidderUuid));
+                if (seller != null) msg(seller, "Your auction #" + id + " sold for " + bid + " ES. Fee: " + fee + " ES.");
+                if (winner != null) {
+                    msg(winner, "You won auction #" + id + ". Your item is in your delivery mailbox.");
+                    deliverItemMail(winner);
+                }
+            }
+            db.commit();
+        } catch (Exception e) {
+            db.rollback();
+            throw e;
+        } finally {
+            db.setAutoCommit(true);
+        }
+    }
+
+    private void cancelAuction(Player player, long id) throws Exception {
+        db.setAutoCommit(false);
+        try {
+            byte[] item;
+            try (PreparedStatement p = db.prepareStatement(
+                "SELECT item FROM auction_listings WHERE id=? AND seller_uuid=? AND status='ACTIVE' " +
+                "AND bidder_uuid IS NULL")) {
+                p.setLong(1, id);
+                p.setString(2, player.getUniqueId().toString());
+                try (ResultSet r = p.executeQuery()) {
+                    if (!r.next()) {
+                        msg(player, "You can cancel only your active listings with no bids.");
+                        db.rollback();
+                        return;
+                    }
+                    item = r.getBytes("item");
+                }
+            }
+            addItemMail(player.getUniqueId(), deserializeItem(item), "Cancelled auction return");
+            try (PreparedStatement u = db.prepareStatement(
+                "UPDATE auction_listings SET status='CANCELLED' WHERE id=? AND seller_uuid=? AND bidder_uuid IS NULL")) {
+                u.setLong(1, id);
+                u.setString(2, player.getUniqueId().toString());
+                if (u.executeUpdate() != 1) throw new IllegalStateException("Listing could not be cancelled.");
+            }
+            db.commit();
+            msg(player, "Listing cancelled. The item is in your delivery mailbox.");
+            deliverItemMail(player);
+        } catch (Exception e) {
+            db.rollback();
+            throw e;
+        } finally {
+            db.setAutoCommit(true);
+        }
+    }
+
 }
