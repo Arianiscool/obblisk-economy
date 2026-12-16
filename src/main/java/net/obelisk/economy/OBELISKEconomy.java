@@ -3,6 +3,7 @@ package net.obelisk.economy;
 
 import org.bukkit.Bukkit;
 import org.bukkit.Material;
+import org.bukkit.NamespacedKey;
 import org.bukkit.OfflinePlayer;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
@@ -15,6 +16,7 @@ import org.bukkit.inventory.InventoryHolder;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.PlayerInventory;
 import org.bukkit.inventory.meta.ItemMeta;
+import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.File;
@@ -25,6 +27,7 @@ import java.util.*;
 public final class OBELISKEconomy extends JavaPlugin implements Listener {
 
     private Connection db;
+    private NamespacedKey banknoteKey;
 
     private static final long STARTING_BALANCE = 100;
     private static final long INITIAL_TREASURY = 500_000;
@@ -32,6 +35,7 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
     private static final long NETHERITE_SELL_PRICE = 100;
     private static final int DAILY_NETHERITE_SELL_LIMIT = 2;
     private static final int MAX_PHYSICAL_TRANSACTION = 64;
+
     private static final int[] MENU_AMOUNTS = {1, 8, 16, 32, 64};
 
     @Override
@@ -42,16 +46,25 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
             }
 
             Class.forName("org.sqlite.JDBC");
+
             db = DriverManager.getConnection(
                 "jdbc:sqlite:" + new File(getDataFolder(), "economy.db").getAbsolutePath()
             );
 
+            banknoteKey = new NamespacedKey(this, "banknote_id");
+
             try (Statement s = db.createStatement()) {
                 s.executeUpdate("CREATE TABLE IF NOT EXISTS accounts (uuid TEXT PRIMARY KEY, name TEXT NOT NULL, balance INTEGER NOT NULL CHECK(balance >= 0))");
+
                 s.executeUpdate("CREATE TABLE IF NOT EXISTS tokens (serial TEXT PRIMARY KEY, status TEXT NOT NULL, owner TEXT NOT NULL)");
+
                 s.executeUpdate("CREATE TABLE IF NOT EXISTS transactions (id INTEGER PRIMARY KEY AUTOINCREMENT, time TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, actor TEXT NOT NULL, target TEXT NOT NULL, amount INTEGER NOT NULL, type TEXT NOT NULL)");
+
                 s.executeUpdate("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value INTEGER NOT NULL)");
+
                 s.executeUpdate("CREATE TABLE IF NOT EXISTS daily_netherite_sales (uuid TEXT NOT NULL, sale_date TEXT NOT NULL, amount INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(uuid, sale_date))");
+
+                s.executeUpdate("CREATE TABLE IF NOT EXISTS banknotes (id TEXT PRIMARY KEY, amount INTEGER NOT NULL CHECK(amount > 0), issuer_uuid TEXT NOT NULL, issuer_name TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'ISSUED', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, redeemed_by TEXT, redeemed_at TEXT)");
             }
 
             try (PreparedStatement p = db.prepareStatement(
@@ -62,7 +75,8 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
             }
 
             Bukkit.getPluginManager().registerEvents(this, this);
-            getLogger().info("OBELISK Economy enabled. Physical currency: ordinary Echo Shards.");
+
+            getLogger().info("OBELISK Economy enabled with physical banknotes.");
 
         } catch (Exception e) {
             getLogger().severe("Could not start economy database: " + e.getMessage());
@@ -73,9 +87,13 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
     @Override
     public void onDisable() {
         try {
-            if (db != null && !db.isClosed()) db.close();
+            if (db != null && !db.isClosed()) {
+                db.close();
+            }
         } catch (SQLException ignored) {}
     }
+
+    // ------------------------- BALANCES -------------------------
 
     private long balance(UUID id, String name) throws SQLException {
         try (PreparedStatement p = db.prepareStatement(
@@ -99,6 +117,7 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
             "SELECT balance FROM accounts WHERE uuid=?"
         )) {
             p.setString(1, id.toString());
+
             try (ResultSet r = p.executeQuery()) {
                 return r.next() ? r.getLong(1) : 0;
             }
@@ -106,7 +125,9 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
     }
 
     private void setBalance(UUID id, String name, long value) throws SQLException {
-        if (value < 0) throw new IllegalArgumentException("Negative balance");
+        if (value < 0) {
+            throw new IllegalArgumentException("Negative balance");
+        }
 
         try (PreparedStatement p = db.prepareStatement(
             "INSERT INTO accounts(uuid,name,balance) VALUES(?,?,?) " +
@@ -119,6 +140,8 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
         }
     }
 
+    // ------------------------- TREASURY -------------------------
+
     private long treasury() throws SQLException {
         try (PreparedStatement p = db.prepareStatement(
             "SELECT value FROM settings WHERE key='treasury'"
@@ -128,7 +151,9 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
     }
 
     private void treasury(long value) throws SQLException {
-        if (value < 0) throw new IllegalArgumentException("Negative treasury");
+        if (value < 0) {
+            throw new IllegalArgumentException("Negative treasury");
+        }
 
         try (PreparedStatement p = db.prepareStatement(
             "UPDATE settings SET value=? WHERE key='treasury'"
@@ -137,6 +162,8 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
             p.executeUpdate();
         }
     }
+
+    // ------------------------- DAILY NETHERITE LIMIT -------------------------
 
     private int netheriteSoldToday(UUID playerId) throws SQLException {
         String today = LocalDate.now().toString();
@@ -167,6 +194,8 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
         }
     }
 
+    // ------------------------- TRANSACTIONS -------------------------
+
     private void log(String actor, String target, long amount, String type)
         throws SQLException {
 
@@ -184,6 +213,8 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
     private void msg(CommandSender sender, String message) {
         sender.sendMessage("§8[§bOBELISK§8] §f" + message);
     }
+
+    // ------------------------- INVENTORY HELPERS -------------------------
 
     private ItemStack[] inventorySnapshot(PlayerInventory inv) {
         ItemStack[] contents = inv.getStorageContents();
@@ -214,13 +245,25 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
         return capacity >= amount;
     }
 
+    private boolean hasEmptyStorageSlot(PlayerInventory inv) {
+        for (ItemStack item : inv.getStorageContents()) {
+            if (item == null || item.getType().isAir()) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private void removeItems(PlayerInventory inv, Material material, int amount) {
         int remaining = amount;
 
         for (int i = 0; i < inv.getStorageContents().length && remaining > 0; i++) {
             ItemStack item = inv.getItem(i);
 
-            if (item == null || item.getType() != material) continue;
+            if (item == null || item.getType() != material) {
+                continue;
+            }
 
             int take = Math.min(remaining, item.getAmount());
 
@@ -236,6 +279,221 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
         if (remaining > 0) {
             throw new IllegalStateException("Not enough items");
         }
+    }
+
+    // ------------------------- BANKNOTE SYSTEM -------------------------
+
+    private ItemStack createBanknoteItem(String id, long amount) {
+        ItemStack note = new ItemStack(Material.PAPER);
+        ItemMeta meta = note.getItemMeta();
+
+        meta.setDisplayName("§b§lOBELISK Banknote");
+
+        meta.setLore(Arrays.asList(
+            "§7Value: §b" + amount + " ES",
+            "§7Serial: §f" + id.substring(0, 8),
+            "",
+            "§eRedeemable at the Central Bank",
+            "§8Official OBELISK currency"
+        ));
+
+        meta.getPersistentDataContainer().set(
+            banknoteKey,
+            PersistentDataType.STRING,
+            id
+        );
+
+        note.setItemMeta(meta);
+        return note;
+    }
+
+    private boolean createBanknote(Player player, long amount) throws Exception {
+        if (amount <= 0 || amount > 1_000_000_000L) {
+            msg(player, "Enter an amount between 1 and 1,000,000,000 ES.");
+            return true;
+        }
+
+        PlayerInventory inv = player.getInventory();
+
+        if (!hasEmptyStorageSlot(inv)) {
+            msg(player, "Make at least one empty inventory slot first.");
+            return true;
+        }
+
+        long currentBalance = balance(player.getUniqueId(), player.getName());
+
+        if (currentBalance < amount) {
+            msg(player, "You don't have enough ES. Required: " + amount + " ES.");
+            return true;
+        }
+
+        String id = UUID.randomUUID().toString();
+        ItemStack[] snapshot = inventorySnapshot(inv);
+
+        db.setAutoCommit(false);
+
+        try {
+            setBalance(
+                player.getUniqueId(),
+                player.getName(),
+                currentBalance - amount
+            );
+
+            try (PreparedStatement p = db.prepareStatement(
+                "INSERT INTO banknotes(id,amount,issuer_uuid,issuer_name,status) " +
+                "VALUES(?,?,?,?,'ISSUED')"
+            )) {
+                p.setString(1, id);
+                p.setLong(2, amount);
+                p.setString(3, player.getUniqueId().toString());
+                p.setString(4, player.getName());
+                p.executeUpdate();
+            }
+
+            Map<Integer, ItemStack> leftovers =
+                inv.addItem(createBanknoteItem(id, amount));
+
+            if (!leftovers.isEmpty()) {
+                throw new IllegalStateException("Could not add banknote to inventory");
+            }
+
+            log(player.getName(), "Physical Banknote", amount, "NOTE_CREATE");
+
+            db.commit();
+
+        } catch (Exception e) {
+            db.rollback();
+            restoreInventory(inv, snapshot);
+            throw e;
+
+        } finally {
+            db.setAutoCommit(true);
+        }
+
+        msg(player, "Created a banknote worth " + amount + " ES.");
+        msg(player, "You can trade it or redeem it at the Central Bank.");
+
+        return true;
+    }
+
+    private boolean redeemBanknotes(Player player) throws Exception {
+        PlayerInventory inv = player.getInventory();
+
+        // Collect note IDs and their inventory slots.
+        Map<String, List<Integer>> notes = new LinkedHashMap<>();
+
+        ItemStack[] contents = inv.getStorageContents();
+
+        for (int i = 0; i < contents.length; i++) {
+            ItemStack item = contents[i];
+
+            if (item == null || item.getType() != Material.PAPER) {
+                continue;
+            }
+
+            ItemMeta meta = item.getItemMeta();
+
+            if (meta == null) {
+                continue;
+            }
+
+            String id = meta.getPersistentDataContainer().get(
+                banknoteKey,
+                PersistentDataType.STRING
+            );
+
+            if (id != null) {
+                notes.computeIfAbsent(id, k -> new ArrayList<>()).add(i);
+            }
+        }
+
+        if (notes.isEmpty()) {
+            msg(player, "You don't have any OBELISK banknotes.");
+            return true;
+        }
+
+        long total = 0;
+        List<Integer> slotsToRemove = new ArrayList<>();
+
+        ItemStack[] snapshot = inventorySnapshot(inv);
+
+        db.setAutoCommit(false);
+
+        try {
+            for (Map.Entry<String, List<Integer>> entry : notes.entrySet()) {
+                String id = entry.getKey();
+
+                long amount = 0;
+                boolean valid = false;
+
+                try (PreparedStatement p = db.prepareStatement(
+                    "SELECT amount,status FROM banknotes WHERE id=?"
+                )) {
+                    p.setString(1, id);
+
+                    try (ResultSet r = p.executeQuery()) {
+                        if (r.next() && r.getString("status").equals("ISSUED")) {
+                            amount = r.getLong("amount");
+                            valid = true;
+                        }
+                    }
+                }
+
+                if (!valid) {
+                    continue;
+                }
+
+                // Only one redemption can succeed for each unique note ID.
+                try (PreparedStatement p = db.prepareStatement(
+                    "UPDATE banknotes SET status='REDEEMED',redeemed_by=?,redeemed_at=CURRENT_TIMESTAMP " +
+                    "WHERE id=? AND status='ISSUED'"
+                )) {
+                    p.setString(1, player.getUniqueId().toString());
+                    p.setString(2, id);
+
+                    if (p.executeUpdate() == 1) {
+                        total = Math.addExact(total, amount);
+                        slotsToRemove.addAll(entry.getValue());
+                    }
+                }
+            }
+
+            if (total == 0) {
+                db.rollback();
+                msg(player, "You don't have any valid, unused OBELISK banknotes.");
+                return true;
+            }
+
+            long oldBalance = balance(player.getUniqueId(), player.getName());
+
+            setBalance(
+                player.getUniqueId(),
+                player.getName(),
+                Math.addExact(oldBalance, total)
+            );
+
+            for (int slot : slotsToRemove) {
+                inv.setItem(slot, null);
+            }
+
+            log(player.getName(), "Digital ES", total, "NOTE_REDEEM");
+
+            db.commit();
+
+        } catch (Exception e) {
+            db.rollback();
+            restoreInventory(inv, snapshot);
+            throw e;
+
+        } finally {
+            db.setAutoCommit(true);
+        }
+
+        msg(player, "Successfully redeemed banknotes for " + total + " ES.");
+        msg(player, "Your new balance: " +
+            balance(player.getUniqueId(), player.getName()) + " ES.");
+
+        return true;
     }
 
     // ------------------------- BANK MENUS -------------------------
@@ -291,6 +549,14 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
                 "§7Daily limit: §e" + DAILY_NETHERITE_SELL_LIMIT + " ingots per player",
                 "§7Click to sell one ingot."));
 
+            inv.setItem(16, menuItem(Material.PAPER, "Redeem Banknotes",
+                "§7Redeem all valid banknotes in your inventory.",
+                "§eClick to redeem."));
+
+            inv.setItem(17, menuItem(Material.WRITABLE_BOOK, "Create Banknote",
+                "§7Convert your ES into a physical Paper note.",
+                "§7Choose the amount."));
+
             inv.setItem(22, menuItem(Material.BOOK, "My History",
                 "§7View your own latest transactions."));
 
@@ -333,6 +599,30 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
         player.openInventory(inv);
     }
 
+    private void openNoteAmountMenu(Player player) {
+        BankMenuHolder holder = new BankMenuHolder("NOTE_CREATE");
+        Inventory inv = Bukkit.createInventory(holder, 27, "§8Create Banknote");
+        holder.inventory = inv;
+
+        int[] amounts = {10, 50, 100, 500, 1000};
+
+        for (int i = 0; i < amounts.length; i++) {
+            int amount = amounts[i];
+
+            inv.setItem(10 + i, menuItem(
+                Material.PAPER,
+                amount + " ES Banknote",
+                "§7Convert " + amount + " ES into a physical note.",
+                "§eClick to create."
+            ));
+        }
+
+        inv.setItem(22, menuItem(Material.ARROW, "Back",
+            "§7Return to the bank."));
+
+        player.openInventory(inv);
+    }
+
     @EventHandler
     public void onBankMenuClick(InventoryClickEvent event) {
         if (!(event.getWhoClicked() instanceof Player player)) return;
@@ -362,6 +652,19 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
                         player.closeInventory();
                         player.performCommand("es exchange sell 1");
                     }
+
+                    case 16 -> {
+                        player.closeInventory();
+
+                        try {
+                            redeemBanknotes(player);
+                        } catch (Exception e) {
+                            getLogger().warning("Banknote redemption error: " + e.getMessage());
+                            msg(player, "Could not redeem your banknotes.");
+                        }
+                    }
+
+                    case 17 -> openNoteAmountMenu(player);
 
                     case 22 -> {
                         player.closeInventory();
@@ -395,6 +698,27 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
 
                     player.closeInventory();
                     player.performCommand("es " + action + " " + amount);
+                }
+                break;
+
+            case "NOTE_CREATE":
+                if (slot == 22) {
+                    openBankMenu(player);
+                    return;
+                }
+
+                if (slot >= 10 && slot <= 14) {
+                    int[] amounts = {10, 50, 100, 500, 1000};
+                    long amount = amounts[slot - 10];
+
+                    player.closeInventory();
+
+                    try {
+                        createBanknote(player, amount);
+                    } catch (Exception e) {
+                        getLogger().warning("Banknote creation error: " + e.getMessage());
+                        msg(player, "Could not create your banknote.");
+                    }
                 }
                 break;
 
@@ -514,7 +838,7 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
 
     private boolean bankCommand(CommandSender sender, String[] args) throws Exception {
         if (args.length == 0) {
-            msg(sender, "Commands: /es menu, /es deposit <amount>, /es withdraw <amount>, /es exchange, /es treasury, /es history [global], /es admin");
+            msg(sender, "Commands: /es menu, /es deposit <amount>, /es withdraw <amount>, /es exchange, /es note create <amount>, /es note redeem, /es treasury, /es history [global], /es admin");
             return true;
         }
 
@@ -527,6 +851,28 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
             }
 
             openBankMenu(player);
+            return true;
+        }
+
+        // ------------------------- BANKNOTE COMMANDS -------------------------
+
+        if (sub.equals("note")) {
+            if (!(sender instanceof Player player)) {
+                msg(sender, "Players only.");
+                return true;
+            }
+
+            if (args.length == 3 && args[1].equalsIgnoreCase("create")) {
+                long amount = Long.parseLong(args[2]);
+                return createBanknote(player, amount);
+            }
+
+            if (args.length == 2 && args[1].equalsIgnoreCase("redeem")) {
+                return redeemBanknotes(player);
+            }
+
+            msg(sender, "Usage: /es note create <amount>");
+            msg(sender, "Or: /es note redeem");
             return true;
         }
 
@@ -678,7 +1024,6 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
             }
 
             try (PreparedStatement p = db.prepareStatement(sql)) {
-
                 if (!global) {
                     String playerName = ((Player) sender).getName();
 
