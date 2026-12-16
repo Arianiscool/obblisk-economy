@@ -1,9 +1,11 @@
+
 name: OBELISKEconomy
-version: 1.0.0
+version: 1.2.0
 main: net.obelisk.economy.OBELISKEconomy
 api-version: '26.3'
 author: OBELISK
 description: Standalone EcoShards economy for OBELISK.
+
 commands:
   balance:
     description: Show your EcoShards balance.
@@ -13,7 +15,8 @@ commands:
     usage: /pay <player> <amount>
   es:
     description: OBELISK EcoShards bank commands.
-    usage: /es <deposit|withdraw|treasury|history|admin>
+    usage: /es <menu|deposit|withdraw|exchange|treasury|history|admin>
+
 permissions:
   obelisk.admin:
     description: Manage the OBELISK economy.
