@@ -1,4 +1,7 @@
-plugins { java }
+
+plugins {
+    java
+}
 
 group = "net.obelisk"
 version = "1.4.1"
@@ -20,6 +23,8 @@ java {
 tasks.jar {
     archiveBaseName.set("OBELISKEconomy")
     archiveVersion.set(project.version.toString())
-    from(configurations.runtimeClasspath.get().map { if (it.isDirectory) it else zipTree(it) })
+    from(configurations.runtimeClasspath.get().map {
+        if (it.isDirectory) it else zipTree(it)
+    })
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE
 }
