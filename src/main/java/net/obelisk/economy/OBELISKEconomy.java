@@ -1459,6 +1459,49 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
 
     // ------------------------- PLAYER MARKET -------------------------
 
+    private static final class MarketHolder implements InventoryHolder {
+        final int page;
+        final Map<Integer, Long> stockIds = new HashMap<>();
+        Inventory inventory;
+        MarketHolder(int page) { this.page = page; }
+        @Override public Inventory getInventory() { return inventory; }
+    }
+
+    private static final class MarketRentHolder implements InventoryHolder {
+        final int page;
+        final Map<Integer, String> stallIds = new HashMap<>();
+        Inventory inventory;
+        MarketRentHolder(int page) { this.page = page; }
+        @Override public Inventory getInventory() { return inventory; }
+    }
+
+    private static final class MarketConfirmHolder implements InventoryHolder {
+        final String stallId;
+        Inventory inventory;
+        MarketConfirmHolder(String stallId) { this.stallId = stallId; }
+        @Override public Inventory getInventory() { return inventory; }
+    }
+
+    private static final class MarketStallHolder implements InventoryHolder {
+        final String stallId;
+        final boolean ownerMenu;
+        final Map<Integer, Long> stockIds = new HashMap<>();
+        Inventory inventory;
+        MarketStallHolder(String stallId, boolean ownerMenu) {
+            this.stallId = stallId;
+            this.ownerMenu = ownerMenu;
+        }
+        @Override public Inventory getInventory() { return inventory; }
+    }
+
+    private static final class MarketPriceHolder implements InventoryHolder {
+        final String stallId;
+        final Map<Integer, Long> prices = new HashMap<>();
+        Inventory inventory;
+        MarketPriceHolder(String stallId) { this.stallId = stallId; }
+        @Override public Inventory getInventory() { return inventory; }
+    }
+
     @EventHandler
     public void onMarketWandUse(PlayerInteractEvent event) {
         ItemStack held = event.getItem();
@@ -1485,8 +1528,8 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
             "JOIN market_stalls s ON s.stall_id=a.stall_id WHERE a.world=? " +
             "AND ? BETWEEN a.min_x AND a.max_x AND ? BETWEEN a.min_y AND a.max_y " +
             "AND ? BETWEEN a.min_z AND a.max_z LIMIT 1")) {
-            q.setString(1, location.getWorld().getName()); q.setInt(2, location.getBlockX());
-            q.setInt(3, location.getBlockY()); q.setInt(4, location.getBlockZ());
+            q.setString(1, location.getWorld().getName());
+            q.setInt(2, location.getBlockX()); q.setInt(3, location.getBlockY()); q.setInt(4, location.getBlockZ());
             try (ResultSet r = q.executeQuery()) {
                 if (!r.next()) return true;
                 return "RENTED".equals(r.getString("status"))
@@ -1496,13 +1539,24 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
         }
     }
 
+    private String marketStallAt(Location location) throws SQLException {
+        if (location == null || location.getWorld() == null) return null;
+        try (PreparedStatement q = db.prepareStatement(
+            "SELECT stall_id FROM market_areas WHERE world=? " +
+            "AND ? BETWEEN min_x AND max_x AND ? BETWEEN min_y AND max_y " +
+            "AND ? BETWEEN min_z AND max_z LIMIT 1")) {
+            q.setString(1, location.getWorld().getName());
+            q.setInt(2, location.getBlockX()); q.setInt(3, location.getBlockY()); q.setInt(4, location.getBlockZ());
+            try (ResultSet r = q.executeQuery()) { return r.next() ? r.getString(1) : null; }
+        }
+    }
+
     @EventHandler
     public void onMarketAreaBreak(BlockBreakEvent event) {
         ItemStack held = event.getPlayer().getInventory().getItemInMainHand();
         if (held.hasItemMeta() && marketWandKey != null
             && held.getItemMeta().getPersistentDataContainer().has(marketWandKey, PersistentDataType.BYTE)) {
-            event.setCancelled(true);
-            return;
+            event.setCancelled(true); return;
         }
         try {
             if (!mayBuildInMarketArea(event.getPlayer(), event.getBlock().getLocation())) {
@@ -1522,21 +1576,43 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
 
     @EventHandler
     public void onMarketAreaInteract(PlayerInteractEvent event) {
-        if (event.getClickedBlock() == null || event.getItem() != null && event.getItem().hasItemMeta()
-            && event.getItem().getItemMeta().getPersistentDataContainer().has(marketWandKey, PersistentDataType.BYTE)) return;
+        if (event.getClickedBlock() == null) return;
+        ItemStack held = event.getItem();
+        if (held != null && held.hasItemMeta() && marketWandKey != null
+            && held.getItemMeta().getPersistentDataContainer().has(marketWandKey, PersistentDataType.BYTE)) return;
+
         try {
-            if (!mayBuildInMarketArea(event.getPlayer(), event.getClickedBlock().getLocation())) {
-                event.setCancelled(true); msg(event.getPlayer(), "You cannot use blocks in this market stall.");
+            Location clicked = event.getClickedBlock().getLocation();
+            String stallId = marketStallAt(clicked);
+            boolean rightClick = event.getAction() == Action.RIGHT_CLICK_BLOCK;
+            Material type = event.getClickedBlock().getType();
+            boolean shopChest = type == Material.CHEST || type == Material.TRAPPED_CHEST || type == Material.BARREL;
+
+            // A stall chest is a shop interface, not a normal container.
+            if (rightClick && shopChest && stallId != null) {
+                event.setCancelled(true);
+                if (isActiveStallOwner(event.getPlayer(), stallId)) openStallManagement(event.getPlayer(), stallId);
+                else openStallShop(event.getPlayer(), stallId);
+                return;
             }
-        } catch (SQLException e) { event.setCancelled(true); getLogger().warning("Market area check failed: " + e.getMessage()); }
+
+            if (!mayBuildInMarketArea(event.getPlayer(), clicked)) {
+                event.setCancelled(true);
+                msg(event.getPlayer(), "You cannot use blocks in this market stall.");
+            }
+        } catch (SQLException e) {
+            event.setCancelled(true);
+            getLogger().warning("Market area interaction check failed: " + e.getMessage());
+        }
     }
 
-    private static final class MarketHolder implements InventoryHolder {
-        final int page;
-        final Map<Integer, Long> stockIds = new HashMap<>();
-        Inventory inventory;
-        MarketHolder(int page) { this.page = page; }
-        @Override public Inventory getInventory() { return inventory; }
+    private boolean isActiveStallOwner(Player player, String stallId) throws SQLException {
+        try (PreparedStatement q = db.prepareStatement(
+            "SELECT 1 FROM market_stalls WHERE stall_id=? AND owner_uuid=? AND status='RENTED' AND expires_at>?")) {
+            q.setString(1, stallId); q.setString(2, player.getUniqueId().toString());
+            q.setLong(3, System.currentTimeMillis());
+            try (ResultSet r = q.executeQuery()) { return r.next(); }
+        }
     }
 
     private void startMarketTimer() {
@@ -1568,8 +1644,7 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
                     owner = r.getString(1);
                 }
             }
-            try (PreparedStatement q = db.prepareStatement(
-                "SELECT item FROM market_stock WHERE stall_id=?")) {
+            try (PreparedStatement q = db.prepareStatement("SELECT item FROM market_stock WHERE stall_id=?")) {
                 q.setString(1, stallId);
                 try (ResultSet r = q.executeQuery()) {
                     while (r.next()) addItemMail(UUID.fromString(owner), deserializeItem(r.getBytes(1)), reason);
@@ -1602,10 +1677,20 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
             }
             msg(sender, "Players only."); return true;
         }
+
         if (args.length == 0 || args[0].equalsIgnoreCase("browse")) {
             openMarketMenu(player, 0); return true;
         }
         String sub = args[0].toLowerCase(Locale.ROOT);
+
+        if (sub.equals("rent")) {
+            if (args.length == 1) openMarketRentMenu(player);
+            else if (args.length == 2) openMarketRentConfirm(player, args[1].toUpperCase(Locale.ROOT));
+            else msg(player, "Usage: /market rent [stall-id]");
+            return true;
+        }
+        if (sub.equals("my") || sub.equals("mystall")) { openMyStall(player); return true; }
+
         if (sub.equals("wand")) {
             if (!player.hasPermission("obelisk.admin")) { msg(player, "No permission."); return true; }
             ItemStack wand = new ItemStack(Material.GOLDEN_AXE);
@@ -1619,6 +1704,7 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
             msg(player, "Market Wand given. Select two corners of a stall area.");
             return true;
         }
+
         if (sub.equals("setarea") && args.length == 2) {
             if (!player.hasPermission("obelisk.admin")) { msg(player, "No permission."); return true; }
             Location[] corners = marketSelections.get(player.getUniqueId());
@@ -1641,7 +1727,8 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
             int maxX = Math.max(corners[0].getBlockX(), corners[1].getBlockX());
             int maxY = Math.max(corners[0].getBlockY(), corners[1].getBlockY());
             int maxZ = Math.max(corners[0].getBlockZ(), corners[1].getBlockZ());
-            try (PreparedStatement q = db.prepareStatement("SELECT stall_id,min_x,min_y,min_z,max_x,max_y,max_z FROM market_areas WHERE world=? AND stall_id<>?")) {
+            try (PreparedStatement q = db.prepareStatement(
+                "SELECT stall_id,min_x,min_y,min_z,max_x,max_y,max_z FROM market_areas WHERE world=? AND stall_id<>?")) {
                 q.setString(1, corners[0].getWorld().getName()); q.setString(2, id);
                 try (ResultSet rs = q.executeQuery()) {
                     while (rs.next()) {
@@ -1652,17 +1739,18 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
                     }
                 }
             }
-            try (PreparedStatement up = db.prepareStatement("INSERT INTO market_areas(stall_id,world,min_x,min_y,min_z,max_x,max_y,max_z) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(stall_id) DO UPDATE SET world=excluded.world,min_x=excluded.min_x,min_y=excluded.min_y,min_z=excluded.min_z,max_x=excluded.max_x,max_y=excluded.max_y,max_z=excluded.max_z")) {
+            try (PreparedStatement up = db.prepareStatement(
+                "INSERT INTO market_areas(stall_id,world,min_x,min_y,min_z,max_x,max_y,max_z) VALUES(?,?,?,?,?,?,?,?) " +
+                "ON CONFLICT(stall_id) DO UPDATE SET world=excluded.world,min_x=excluded.min_x,min_y=excluded.min_y,min_z=excluded.min_z,max_x=excluded.max_x,max_y=excluded.max_y,max_z=excluded.max_z")) {
                 up.setString(1, id); up.setString(2, corners[0].getWorld().getName());
                 up.setInt(3,minX); up.setInt(4,minY); up.setInt(5,minZ); up.setInt(6,maxX); up.setInt(7,maxY); up.setInt(8,maxZ); up.executeUpdate();
             }
             marketSelections.remove(player.getUniqueId());
             msg(player, "Physical area assigned to market stall " + id + "."); return true;
         }
-        if (sub.equals("create")) {
-            if (!player.hasPermission("obelisk.admin") || args.length != 2) {
-                msg(player, "Admin usage: /market create <stall-id>"); return true;
-            }
+
+        if (sub.equals("create") && args.length == 2) {
+            if (!player.hasPermission("obelisk.admin")) { msg(player, "No permission."); return true; }
             String id = args[1].toUpperCase(Locale.ROOT);
             try (PreparedStatement p = db.prepareStatement(
                 "INSERT OR IGNORE INTO market_stalls(stall_id,status) VALUES(?,'AVAILABLE')")) {
@@ -1670,53 +1758,18 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
             }
             msg(player, "Stall " + id + " created (or already exists)."); return true;
         }
-        if (sub.equals("stalls")) {
-            try (PreparedStatement q = db.prepareStatement("SELECT stall_id,status,owner_name,expires_at FROM market_stalls ORDER BY stall_id");
-                 ResultSet r = q.executeQuery()) {
-                msg(player, "Market stalls:");
-                while (r.next()) {
-                    String state = r.getString("status");
-                    String extra = state.equals("RENTED") ? " — " + r.getString("owner_name") + ", " +
-                        Math.max(0, (r.getLong("expires_at") - System.currentTimeMillis()) / 86400000L) + " days left" : " — available";
-                    msg(player, r.getString("stall_id") + extra);
-                }
-            }
-            return true;
-        }
-        if (sub.equals("rent") && args.length == 2) {
-            String id = args[1].toUpperCase(Locale.ROOT);
-            long bal = balance(player.getUniqueId(), player.getName());
-            if (bal < MARKET_RENT_ES) { msg(player, "Rent costs " + MARKET_RENT_ES + " ES for 7 days. Not enough ES."); return true; }
-            db.setAutoCommit(false);
-            try {
-                try (PreparedStatement u = db.prepareStatement(
-                    "UPDATE market_stalls SET owner_uuid=?,owner_name=?,expires_at=?,status='RENTED' WHERE stall_id=? AND status='AVAILABLE'")) {
-                    u.setString(1, player.getUniqueId().toString()); u.setString(2, player.getName());
-                    u.setLong(3, System.currentTimeMillis() + MARKET_RENT_PERIOD_MS); u.setString(4, id);
-                    if (u.executeUpdate() != 1) { db.rollback(); msg(player, "That stall does not exist or is already rented."); return true; }
-                }
-                setBalance(player.getUniqueId(), player.getName(), bal - MARKET_RENT_ES);
-                log(player.getName(), "OBELISK Market", MARKET_RENT_ES, "MARKET_RENT");
-                db.commit();
-            } catch (Exception e) { db.rollback(); throw e; }
-            finally { db.setAutoCommit(true); }
-            msg(player, "You rented stall " + id + " for 7 days. Rent: " + MARKET_RENT_ES + " ES."); return true;
-        }
+
+        if (sub.equals("stalls")) { openMarketRentMenu(player); return true; }
+
         if (sub.equals("stock") && args.length == 2) {
             long price = Long.parseLong(args[1]);
             if (price < 1 || price > 1_000_000_000L) { msg(player, "Enter a valid price."); return true; }
             String stall = getOwnedActiveStall(player);
-            if (stall == null) { msg(player, "You need an active rented stall first. Use /market stalls and /market rent <id>."); return true; }
-            ItemStack hand = player.getInventory().getItemInMainHand();
-            if (hand == null || hand.getType().isAir()) { msg(player, "Hold the item stack you want to stock."); return true; }
-            try (PreparedStatement p = db.prepareStatement(
-                "INSERT INTO market_stock(stall_id,owner_uuid,owner_name,item,price,created_at) VALUES(?,?,?,?,?,?)")) {
-                p.setString(1, stall); p.setString(2, player.getUniqueId().toString()); p.setString(3, player.getName());
-                p.setBytes(4, serializeItem(hand)); p.setLong(5, price); p.setLong(6, System.currentTimeMillis()); p.executeUpdate();
-            }
-            msg(player, "Stocked " + hand.getAmount() + "x " + hand.getType() + " in stall " + stall + " for " + price + " ES.");
-            player.getInventory().setItemInMainHand(null); return true;
+            if (stall == null) { msg(player, "You need an active rented stall first. Use /market rent."); return true; }
+            stockHeldItem(player, stall, price);
+            return true;
         }
+
         if (sub.equals("release")) {
             String stall = getOwnedActiveStall(player);
             if (stall == null) { msg(player, "You do not have an active rented stall."); return true; }
@@ -1724,10 +1777,103 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
             msg(player, "Your stall has been released. Unsold stock has been sent to your mailbox."); return true;
         }
         if (sub.equals("help")) {
-            msg(player, "/market | /market stalls | /market rent <id> | /market stock <price> | /market release");
-            msg(player, "Admin: /market create <id> | /market wand | /market setarea <id>. Weekly rent: " + MARKET_RENT_ES + " ES."); return true;
+            msg(player, "/market | /market rent | /market my | /market stock <price> | /market release");
+            msg(player, "Admin: /market create <id> | /market wand | /market setarea <id>. Rent: " + MARKET_RENT_ES + " ES for 7 days.");
+            return true;
         }
         msg(player, "Use /market help."); return true;
+    }
+
+    private void openMarketRentMenu(Player player) { openMarketRentMenu(player, 0); }
+
+    private void openMarketRentMenu(Player player, int page) {
+        try {
+            expireMarketRentals();
+            MarketRentHolder holder = new MarketRentHolder(Math.max(0, page));
+            Inventory inv = Bukkit.createInventory(holder, 54, "§8OBELISK Stall Rentals");
+            holder.inventory = inv;
+            try (PreparedStatement q = db.prepareStatement(
+                "SELECT stall_id,status,owner_name,expires_at FROM market_stalls ORDER BY stall_id LIMIT 45 OFFSET ?")) {
+                q.setInt(1, holder.page * 45);
+                try (ResultSet r = q.executeQuery()) {
+                    int slot = 0;
+                    while (r.next() && slot < 45) {
+                        String id = r.getString("stall_id");
+                        boolean available = "AVAILABLE".equals(r.getString("status")) || r.getLong("expires_at") <= System.currentTimeMillis();
+                        ItemStack display = menuItem(available ? Material.EMERALD_BLOCK : Material.BARRIER,
+                            "Stall " + id,
+                            available ? "§aAvailable to rent" : "§cCurrently rented by " + r.getString("owner_name"),
+                            "§7Price: §b" + MARKET_RENT_ES + " ES",
+                            "§7Duration: §f7 days",
+                            available ? "§eClick to review and confirm" : "§8Unavailable");
+                        inv.setItem(slot, display);
+                        if (available) holder.stallIds.put(slot, id);
+                        slot++;
+                    }
+                }
+            }
+            inv.setItem(45, menuItem(Material.ARROW, "Previous Page"));
+            inv.setItem(49, menuItem(Material.BOOK, "My Stall", "§7Open your rented stall management."));
+            inv.setItem(53, menuItem(Material.ARROW, "Next Page"));
+            player.openInventory(inv);
+        } catch (Exception e) {
+            getLogger().warning("Could not open stall rentals: " + e.getMessage());
+            msg(player, "Could not open stall rentals.");
+        }
+    }
+
+    private void openMarketRentConfirm(Player player, String stallId) {
+        try {
+            expireMarketRentals();
+            boolean available = false;
+            try (PreparedStatement q = db.prepareStatement(
+                "SELECT status,expires_at FROM market_stalls WHERE stall_id=?")) {
+                q.setString(1, stallId);
+                try (ResultSet r = q.executeQuery()) {
+                    available = r.next() && ("AVAILABLE".equals(r.getString("status")) || r.getLong("expires_at") <= System.currentTimeMillis());
+                }
+            }
+            if (!available) { msg(player, "That stall is unavailable."); openMarketRentMenu(player); return; }
+            String existing = getOwnedActiveStall(player);
+            if (existing != null) { msg(player, "You already rent stall " + existing + ". Only one stall per player."); openStallManagement(player, existing); return; }
+            MarketConfirmHolder holder = new MarketConfirmHolder(stallId);
+            Inventory inv = Bukkit.createInventory(holder, 27, "§8Confirm Stall Rental");
+            holder.inventory = inv;
+            inv.setItem(4, menuItem(Material.EMERALD_BLOCK, "Rent Stall " + stallId,
+                "§7Cost: §b" + MARKET_RENT_ES + " ES",
+                "§7Duration: §f7 days",
+                "§7No additional rental fee."));
+            inv.setItem(11, menuItem(Material.LIME_WOOL, "Confirm Rental", "§ePay " + MARKET_RENT_ES + " ES and rent this stall."));
+            inv.setItem(15, menuItem(Material.RED_WOOL, "Cancel", "§7Return to stall list."));
+            player.openInventory(inv);
+        } catch (Exception e) {
+            getLogger().warning("Could not prepare stall rental: " + e.getMessage());
+            msg(player, "Could not prepare that rental.");
+        }
+    }
+
+    private void rentMarketStall(Player player, String stallId) throws Exception {
+        expireMarketRentals();
+        long currentBalance = balance(player.getUniqueId(), player.getName());
+        if (currentBalance < MARKET_RENT_ES) { msg(player, "Rent costs " + MARKET_RENT_ES + " ES for 7 days. Not enough ES."); return; }
+        if (getOwnedActiveStall(player) != null) { msg(player, "You can rent only one stall at a time."); return; }
+        db.setAutoCommit(false);
+        try {
+            try (PreparedStatement u = db.prepareStatement(
+                "UPDATE market_stalls SET owner_uuid=?,owner_name=?,expires_at=?,status='RENTED' " +
+                "WHERE stall_id=? AND (status='AVAILABLE' OR expires_at<=?)")) {
+                u.setString(1, player.getUniqueId().toString()); u.setString(2, player.getName());
+                u.setLong(3, System.currentTimeMillis() + MARKET_RENT_PERIOD_MS); u.setString(4, stallId);
+                u.setLong(5, System.currentTimeMillis());
+                if (u.executeUpdate() != 1) throw new IllegalStateException("That stall is no longer available.");
+            }
+            setBalance(player.getUniqueId(), player.getName(), currentBalance - MARKET_RENT_ES);
+            log(player.getName(), "OBELISK Market", MARKET_RENT_ES, "MARKET_RENT");
+            db.commit();
+        } catch (Exception e) { db.rollback(); throw e; }
+        finally { db.setAutoCommit(true); }
+        msg(player, "You rented stall " + stallId + " for 7 days. Rent: " + MARKET_RENT_ES + " ES.");
+        openStallManagement(player, stallId);
     }
 
     private String getOwnedActiveStall(Player player) throws SQLException {
@@ -1736,6 +1882,104 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
             q.setString(1, player.getUniqueId().toString()); q.setLong(2, System.currentTimeMillis());
             try (ResultSet r = q.executeQuery()) { return r.next() ? r.getString(1) : null; }
         }
+    }
+
+    private void openMyStall(Player player) {
+        try {
+            String stall = getOwnedActiveStall(player);
+            if (stall == null) { msg(player, "You do not currently rent a stall."); openMarketRentMenu(player); return; }
+            openStallManagement(player, stall);
+        } catch (SQLException e) { msg(player, "Could not load your stall."); }
+    }
+
+    private void stockHeldItem(Player player, String stallId, long price) throws Exception {
+        if (price < 1 || price > 1_000_000_000L) { msg(player, "Enter a valid price."); return; }
+        if (!isActiveStallOwner(player, stallId)) { msg(player, "You do not own this active stall."); return; }
+        ItemStack hand = player.getInventory().getItemInMainHand();
+        if (hand == null || hand.getType().isAir()) { msg(player, "Hold the item stack you want to stock in your main hand."); return; }
+        byte[] encoded = serializeItem(hand);
+        try (PreparedStatement p = db.prepareStatement(
+            "INSERT INTO market_stock(stall_id,owner_uuid,owner_name,item,price,created_at) VALUES(?,?,?,?,?,?)")) {
+            p.setString(1, stallId); p.setString(2, player.getUniqueId().toString()); p.setString(3, player.getName());
+            p.setBytes(4, encoded); p.setLong(5, price); p.setLong(6, System.currentTimeMillis()); p.executeUpdate();
+        }
+        player.getInventory().setItemInMainHand(null);
+        msg(player, "Stocked the held item in stall " + stallId + " for " + price + " ES.");
+        openStallManagement(player, stallId);
+    }
+
+    private void openMarketPriceMenu(Player player, String stallId) {
+        try {
+            if (!isActiveStallOwner(player, stallId)) { msg(player, "You do not own this active stall."); return; }
+            MarketPriceHolder holder = new MarketPriceHolder(stallId);
+            Inventory inv = Bukkit.createInventory(holder, 27, "§8Set Market Item Price");
+            holder.inventory = inv;
+            long[] prices = {1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000};
+            for (int i = 0; i < prices.length; i++) {
+                long price = prices[i];
+                inv.setItem(i, menuItem(Material.EMERALD, price + " ES", "§7Set the held item's price to " + price + " ES.", "§eClick to stock item."));
+                holder.prices.put(i, price);
+            }
+            inv.setItem(22, menuItem(Material.ARROW, "Back to Stall Management"));
+            player.openInventory(inv);
+        } catch (Exception e) { msg(player, "Could not open the price menu."); }
+    }
+
+    private void openStallManagement(Player player, String stallId) {
+        try {
+            if (!isActiveStallOwner(player, stallId)) { msg(player, "You do not own this active stall."); return; }
+            MarketStallHolder holder = new MarketStallHolder(stallId, true);
+            Inventory inv = Bukkit.createInventory(holder, 54, "§8Manage Stall " + stallId);
+            holder.inventory = inv;
+            try (PreparedStatement q = db.prepareStatement("SELECT id,item,price FROM market_stock WHERE stall_id=? ORDER BY id LIMIT 45")) {
+                q.setString(1, stallId);
+                try (ResultSet r = q.executeQuery()) {
+                    int slot = 0;
+                    while (r.next()) {
+                        ItemStack display = deserializeItem(r.getBytes("item"));
+                        ItemMeta meta = display.getItemMeta();
+                        List<String> lore = meta.hasLore() && meta.getLore() != null ? new ArrayList<>(meta.getLore()) : new ArrayList<>();
+                        lore.add("§7Price: §b" + r.getLong("price") + " ES");
+                        lore.add("§eClick to remove and return to your mailbox");
+                        meta.setLore(lore); display.setItemMeta(meta);
+                        inv.setItem(slot, display); holder.stockIds.put(slot, r.getLong("id")); slot++;
+                    }
+                }
+            }
+            inv.setItem(49, menuItem(Material.HOPPER, "Add Held Item", "§7Hold an item in your main hand.", "§7Choose its price in the next menu."));
+            inv.setItem(51, menuItem(Material.BARREL, "View Customer Shop", "§7Preview your stall's public shop."));
+            inv.setItem(53, menuItem(Material.BARRIER, "Release Stall", "§cRelease now; unsold items go to your mailbox."));
+            player.openInventory(inv);
+        } catch (Exception e) { getLogger().warning("Could not open stall management: " + e.getMessage()); msg(player, "Could not open stall management."); }
+    }
+
+    private void openStallShop(Player player, String stallId) {
+        try {
+            MarketStallHolder holder = new MarketStallHolder(stallId, false);
+            Inventory inv = Bukkit.createInventory(holder, 54, "§8Stall Shop " + stallId);
+            holder.inventory = inv;
+            try (PreparedStatement q = db.prepareStatement(
+                "SELECT s.id,s.item,s.price,s.owner_name FROM market_stock s JOIN market_stalls t ON t.stall_id=s.stall_id " +
+                "WHERE s.stall_id=? AND t.status='RENTED' AND t.expires_at>? ORDER BY s.id LIMIT 45")) {
+                q.setString(1, stallId); q.setLong(2, System.currentTimeMillis());
+                try (ResultSet r = q.executeQuery()) {
+                    int slot = 0;
+                    while (r.next()) {
+                        ItemStack display = deserializeItem(r.getBytes("item"));
+                        ItemMeta meta = display.getItemMeta();
+                        List<String> lore = meta.hasLore() && meta.getLore() != null ? new ArrayList<>(meta.getLore()) : new ArrayList<>();
+                        lore.add("§7Price: §b" + r.getLong("price") + " ES");
+                        lore.add("§7Seller: §f" + r.getString("owner_name"));
+                        lore.add("§7Market fee: §e5% (paid from sale price)");
+                        lore.add("§eClick to purchase");
+                        meta.setLore(lore); display.setItemMeta(meta);
+                        inv.setItem(slot, display); holder.stockIds.put(slot, r.getLong("id")); slot++;
+                    }
+                }
+            }
+            inv.setItem(49, menuItem(Material.ARROW, "Back", "§7Close the shop menu."));
+            player.openInventory(inv);
+        } catch (Exception e) { getLogger().warning("Could not open stall shop: " + e.getMessage()); msg(player, "Could not open this stall's shop."); }
     }
 
     private void openMarketMenu(Player player, int page) {
@@ -1755,16 +1999,108 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
                         lore.add("§7Price: §b" + r.getLong("price") + " ES");
                         lore.add("§7Seller: " + r.getString("owner_name"));
                         lore.add("§7Stall: " + r.getString("stall_id"));
+                        lore.add("§7Market fee: §e5% (paid from sale price)");
                         lore.add("§eClick to purchase"); meta.setLore(lore); display.setItemMeta(meta);
                         inv.setItem(slot, display); holder.stockIds.put(slot, r.getLong("id")); slot++;
                     }
                 }
             }
             inv.setItem(45, menuItem(Material.ARROW, "Previous page"));
-            inv.setItem(49, menuItem(Material.BARREL, "Rent a stall", "§7Use /market stalls to see available stalls."));
+            inv.setItem(47, menuItem(Material.BOOK, "My Stall", "§7Manage your rented stall."));
+            inv.setItem(49, menuItem(Material.BARREL, "Rent a Stall", "§7Rent for 100 ES / 7 days."));
             inv.setItem(53, menuItem(Material.ARROW, "Next page"));
             player.openInventory(inv);
         } catch (Exception e) { getLogger().warning("Could not open player market: " + e.getMessage()); msg(player, "Could not open the Player Market."); }
+    }
+
+    @EventHandler
+    public void onMarketRentMenuClick(InventoryClickEvent event) {
+        if (!(event.getWhoClicked() instanceof Player player)) return;
+        if (!(event.getView().getTopInventory().getHolder() instanceof MarketRentHolder holder)) return;
+        event.setCancelled(true);
+        if (event.getClickedInventory() != event.getView().getTopInventory()) return;
+        int slot = event.getRawSlot();
+        if (slot == 45) { openMarketRentMenu(player, Math.max(0, holder.page - 1)); return; }
+        if (slot == 49) { openMyStall(player); return; }
+        if (slot == 53) { openMarketRentMenu(player, holder.page + 1); return; }
+        String stall = holder.stallIds.get(slot);
+        if (stall != null) openMarketRentConfirm(player, stall);
+    }
+
+    @EventHandler
+    public void onMarketRentConfirmClick(InventoryClickEvent event) {
+        if (!(event.getWhoClicked() instanceof Player player)) return;
+        if (!(event.getView().getTopInventory().getHolder() instanceof MarketConfirmHolder holder)) return;
+        event.setCancelled(true);
+        if (event.getClickedInventory() != event.getView().getTopInventory()) return;
+        if (event.getRawSlot() == 11) {
+            player.closeInventory();
+            try { rentMarketStall(player, holder.stallId); }
+            catch (Exception e) { getLogger().warning("Stall rental failed: " + e.getMessage()); msg(player, "Rental failed. Please try again."); }
+        } else if (event.getRawSlot() == 15) openMarketRentMenu(player);
+    }
+
+    @EventHandler
+    public void onMarketStallMenuClick(InventoryClickEvent event) {
+        if (!(event.getWhoClicked() instanceof Player player)) return;
+        if (!(event.getView().getTopInventory().getHolder() instanceof MarketStallHolder holder)) return;
+        event.setCancelled(true);
+        if (event.getClickedInventory() != event.getView().getTopInventory()) return;
+        int slot = event.getRawSlot();
+        Long stockId = holder.stockIds.get(slot);
+        if (stockId != null) {
+            if (!holder.ownerMenu) {
+                try { purchaseMarketStock(player, stockId); openStallShop(player, holder.stallId); }
+                catch (Exception e) { getLogger().warning("Stall purchase failed: " + e.getMessage()); msg(player, "Purchase failed. Please try again."); }
+            } else {
+                try {
+                    if (!isActiveStallOwner(player, holder.stallId)) { msg(player, "You no longer own this stall."); return; }
+                    db.setAutoCommit(false);
+                    try {
+                        byte[] itemBytes;
+                        try (PreparedStatement q = db.prepareStatement("SELECT item FROM market_stock WHERE id=? AND stall_id=?")) {
+                            q.setLong(1, stockId); q.setString(2, holder.stallId);
+                            try (ResultSet r = q.executeQuery()) { if (!r.next()) { db.rollback(); return; } itemBytes = r.getBytes(1); }
+                        }
+                        addItemMail(player.getUniqueId(), deserializeItem(itemBytes), "Removed stock from stall " + holder.stallId);
+                        try (PreparedStatement d = db.prepareStatement("DELETE FROM market_stock WHERE id=? AND stall_id=?")) {
+                            d.setLong(1, stockId); d.setString(2, holder.stallId); d.executeUpdate();
+                        }
+                        db.commit();
+                    } catch (Exception e) { db.rollback(); throw e; }
+                    finally { db.setAutoCommit(true); }
+                    msg(player, "Item removed. It is waiting in your mailbox.");
+                    openStallManagement(player, holder.stallId);
+                } catch (Exception e) { getLogger().warning("Could not remove stall stock: " + e.getMessage()); msg(player, "Could not remove that stock item."); }
+            }
+            return;
+        }
+        if (holder.ownerMenu && slot == 49) {
+            openMarketPriceMenu(player, holder.stallId);
+        } else if (holder.ownerMenu && slot == 51) {
+            openStallShop(player, holder.stallId);
+        } else if (holder.ownerMenu && slot == 53) {
+            player.closeInventory();
+            try { releaseStallToMailbox(holder.stallId, "Market stall released"); msg(player, "Your stall has been released. Unsold stock was sent to your mailbox."); }
+            catch (Exception e) { getLogger().warning("Stall release failed: " + e.getMessage()); msg(player, "Could not release the stall."); }
+        } else if (!holder.ownerMenu && slot == 49) {
+            player.closeInventory();
+        }
+    }
+
+    @EventHandler
+    public void onMarketPriceMenuClick(InventoryClickEvent event) {
+        if (!(event.getWhoClicked() instanceof Player player)) return;
+        if (!(event.getView().getTopInventory().getHolder() instanceof MarketPriceHolder holder)) return;
+        event.setCancelled(true);
+        if (event.getClickedInventory() != event.getView().getTopInventory()) return;
+        int slot = event.getRawSlot();
+        if (slot == 22) { openStallManagement(player, holder.stallId); return; }
+        Long price = holder.prices.get(slot);
+        if (price == null) return;
+        player.closeInventory();
+        try { stockHeldItem(player, holder.stallId, price); }
+        catch (Exception e) { getLogger().warning("Could not stock market item: " + e.getMessage()); msg(player, "Could not stock that item. It should still be in your inventory."); }
     }
 
     @EventHandler
@@ -1776,6 +2112,8 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
         int slot = event.getRawSlot();
         if (slot == 45) { openMarketMenu(player, Math.max(0, holder.page - 1)); return; }
         if (slot == 53) { openMarketMenu(player, holder.page + 1); return; }
+        if (slot == 47) { openMyStall(player); return; }
+        if (slot == 49) { openMarketRentMenu(player); return; }
         Long stockId = holder.stockIds.get(slot);
         if (stockId == null) return;
         try { purchaseMarketStock(player, stockId); openMarketMenu(player, holder.page); }
@@ -1799,35 +2137,25 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
             if (buyer.getUniqueId().toString().equals(ownerUuid)) { db.rollback(); msg(buyer, "You cannot buy your own stock."); return; }
             long buyerBal = balance(buyer.getUniqueId(), buyer.getName());
             if (buyerBal < price) { db.rollback(); msg(buyer, "You need " + price + " ES to buy this item."); return; }
+            long fee = feeFor(price); // 5%, rounded up to the next whole ES
+            long sellerGets = price - fee;
             long sellerBal = balance(UUID.fromString(ownerUuid), ownerName);
             setBalance(buyer.getUniqueId(), buyer.getName(), buyerBal - price);
-            setBalance(UUID.fromString(ownerUuid), ownerName, Math.addExact(sellerBal, price));
+            setBalance(UUID.fromString(ownerUuid), ownerName, Math.addExact(sellerBal, sellerGets));
+            treasury(Math.addExact(treasury(), fee));
             addItemMail(buyer.getUniqueId(), deserializeItem(itemBytes), "Player Market purchase from stall " + stallId);
             try (PreparedStatement d = db.prepareStatement("DELETE FROM market_stock WHERE id=?")) {
                 d.setLong(1, stockId); if (d.executeUpdate() != 1) throw new IllegalStateException("Stock was already sold.");
             }
-            log(buyer.getName(), ownerName, price, "MARKET_PURCHASE"); db.commit();
-            msg(buyer, "Purchased successfully. Your item is waiting in your mailbox.");
-            Player seller = Bukkit.getPlayer(UUID.fromString(ownerUuid)); if (seller != null) msg(seller, "Your market item sold for " + price + " ES. Earnings were added to your balance.");
+            log(buyer.getName(), ownerName, price, "MARKET_PURCHASE");
+            log(ownerName, "Central Bank", fee, "MARKET_FEE");
+            db.commit();
+            msg(buyer, "Purchased successfully for " + price + " ES. Your item is waiting in your mailbox.");
+            Player seller = Bukkit.getPlayer(UUID.fromString(ownerUuid));
+            if (seller != null) msg(seller, "Your market item sold for " + price + " ES. Fee: " + fee + " ES. You received " + sellerGets + " ES.");
+            deliverItemMail(buyer);
         } catch (Exception e) { db.rollback(); throw e; }
         finally { db.setAutoCommit(true); }
-    }
-
-    private static final class AuctionHolder implements InventoryHolder {
-        final int page;
-        final boolean mine;
-        final Map<Integer, Long> listingIds = new HashMap<>();
-        Inventory inventory;
-
-        AuctionHolder(int page, boolean mine) {
-            this.page = page;
-            this.mine = mine;
-        }
-
-        @Override
-        public Inventory getInventory() {
-            return inventory;
-        }
     }
 
     private byte[] serializeItem(ItemStack item) throws Exception {
