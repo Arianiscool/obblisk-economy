@@ -1406,6 +1406,23 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
         return true;
     }
 
+    private static final class AuctionHolder implements InventoryHolder {
+        final int page;
+        final boolean mine;
+        final Map<Integer, Long> listingIds = new HashMap<>();
+        Inventory inventory;
+
+        AuctionHolder(int page, boolean mine) {
+            this.page = page;
+            this.mine = mine;
+        }
+
+        @Override
+        public Inventory getInventory() {
+            return inventory;
+        }
+    }
+
     // ========================= TRADING + AUCTION HOUSE =========================
 
     private static final long AUCTION_DURATION_MS = 24L * 60L * 60L * 1000L;
