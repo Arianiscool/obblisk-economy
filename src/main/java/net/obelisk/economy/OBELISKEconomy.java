@@ -5,6 +5,7 @@ import org.bukkit.Bukkit;
 import org.bukkit.Material;
 import org.bukkit.Location;
 import org.bukkit.block.Block;
+import org.bukkit.block.Container;
 import org.bukkit.NamespacedKey;
 import org.bukkit.OfflinePlayer;
 import org.bukkit.command.Command;
@@ -1476,11 +1477,33 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
 
     // ------------------------- PLAYER MARKET -------------------------
 
+    private static final class MarketOffer {
+        final String stallId;
+        final ItemStack item;
+        final long price;
+        final int stock;
+        MarketOffer(String stallId, ItemStack item, long price, int stock) {
+            this.stallId = stallId; this.item = item.clone(); this.price = price; this.stock = stock;
+        }
+    }
+
     private static final class MarketHolder implements InventoryHolder {
         final int page;
-        final Map<Integer, Long> stockIds = new HashMap<>();
+        final Map<Integer, MarketOffer> offers = new HashMap<>();
         Inventory inventory;
         MarketHolder(int page) { this.page = page; }
+        @Override public Inventory getInventory() { return inventory; }
+    }
+
+    private static final class MarketQuantityHolder implements InventoryHolder {
+        final String stallId;
+        final ItemStack item;
+        final long unitPrice;
+        final Map<Integer, Integer> quantities = new HashMap<>();
+        Inventory inventory;
+        MarketQuantityHolder(String stallId, ItemStack item, long unitPrice) {
+            this.stallId = stallId; this.item = item.clone(); this.unitPrice = unitPrice;
+        }
         @Override public Inventory getInventory() { return inventory; }
     }
 
@@ -1503,6 +1526,7 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
         final String stallId;
         final boolean ownerMenu;
         final Map<Integer, Long> stockIds = new HashMap<>();
+        final Map<Integer, MarketOffer> offers = new HashMap<>();
         Inventory inventory;
         MarketStallHolder(String stallId, boolean ownerMenu) {
             this.stallId = stallId;
@@ -1570,6 +1594,14 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
 
     @EventHandler
     public void onMarketAreaBreak(BlockBreakEvent event) {
+        try {
+            String stallId = marketStallAt(event.getBlock().getLocation());
+            if (stallId != null && isRegisteredMarketChest(stallId, event.getBlock().getLocation())) {
+                event.setCancelled(true);
+                msg(event.getPlayer(), "This is the registered market stock chest. Release the stall before removing it.");
+                return;
+            }
+        } catch (SQLException e) { event.setCancelled(true); getLogger().warning("Market chest protection check failed: " + e.getMessage()); return; }
         ItemStack held = event.getPlayer().getInventory().getItemInMainHand();
         if (held.hasItemMeta() && marketWandKey != null
             && held.getItemMeta().getPersistentDataContainer().has(marketWandKey, PersistentDataType.BYTE)) {
@@ -1597,22 +1629,36 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
         ItemStack held = event.getItem();
         if (held != null && held.hasItemMeta() && marketWandKey != null
             && held.getItemMeta().getPersistentDataContainer().has(marketWandKey, PersistentDataType.BYTE)) return;
-
         try {
             Location clicked = event.getClickedBlock().getLocation();
             String stallId = marketStallAt(clicked);
+            if (stallId == null) return;
             boolean rightClick = event.getAction() == Action.RIGHT_CLICK_BLOCK;
             Material type = event.getClickedBlock().getType();
             boolean shopChest = type == Material.CHEST || type == Material.TRAPPED_CHEST || type == Material.BARREL;
-
-            // A stall chest is a shop interface, not a normal container.
-            if (rightClick && shopChest && stallId != null) {
-                event.setCancelled(true);
-                if (isActiveStallOwner(event.getPlayer(), stallId)) openStallManagement(event.getPlayer(), stallId);
-                else openStallShop(event.getPlayer(), stallId);
+            if (rightClick && shopChest) {
+                if (isActiveStallOwner(event.getPlayer(), stallId)) {
+                    String registered = getMarketChestLocationKey(stallId);
+                    String clickedKey = locationKey(clicked);
+                    if (registered == null) {
+                        saveMarketChest(stallId, clicked);
+                        msg(event.getPlayer(), "This is now your stall's stock chest. Add/remove stock normally; set prices with /market stock <price> while holding one sample item.");
+                        return; // let the owner open the physical container
+                    }
+                    if (registered.equals(clickedKey)) return; // owner uses the actual chest normally
+                    event.setCancelled(true);
+                    msg(event.getPlayer(), "This stall already has a registered stock chest.");
+                    return;
+                }
+                if (isRegisteredMarketChest(stallId, clicked)) {
+                    event.setCancelled(true);
+                    openStallShop(event.getPlayer(), stallId);
+                } else {
+                    event.setCancelled(true);
+                    msg(event.getPlayer(), "This stall's stock chest has not been configured yet.");
+                }
                 return;
             }
-
             if (!mayBuildInMarketArea(event.getPlayer(), clicked)) {
                 event.setCancelled(true);
                 msg(event.getPlayer(), "You cannot use blocks in this market stall.");
@@ -1650,6 +1696,8 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
     }
 
     private void releaseStallToMailbox(String stallId, String reason) throws Exception {
+        Inventory releaseChestInventory = null;
+        ItemStack[] releaseChestSnapshot = null;
         db.setAutoCommit(false);
         try {
             String owner;
@@ -1661,6 +1709,19 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
                     owner = r.getString(1);
                 }
             }
+            Location chestLocation = getMarketChestLocation(stallId);
+            if (chestLocation != null && chestLocation.getWorld() != null) {
+                chestLocation.getChunk().load();
+            }
+            if (chestLocation != null && chestLocation.getWorld() != null
+                && chestLocation.getBlock().getState() instanceof Container container) {
+                releaseChestInventory = container.getInventory();
+                releaseChestSnapshot = cloneContents(releaseChestInventory.getContents());
+                for (ItemStack stack : releaseChestSnapshot) {
+                    if (stack != null && !stack.getType().isAir()) addItemMail(UUID.fromString(owner), stack.clone(), reason);
+                }
+                releaseChestInventory.clear();
+            }
             try (PreparedStatement q = db.prepareStatement("SELECT item FROM market_stock WHERE stall_id=?")) {
                 q.setString(1, stallId);
                 try (ResultSet r = q.executeQuery()) {
@@ -1670,6 +1731,12 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
             try (PreparedStatement d = db.prepareStatement("DELETE FROM market_stock WHERE stall_id=?")) {
                 d.setString(1, stallId); d.executeUpdate();
             }
+            try (PreparedStatement d = db.prepareStatement("DELETE FROM market_prices WHERE stall_id=?")) {
+                d.setString(1, stallId); d.executeUpdate();
+            }
+            try (PreparedStatement d = db.prepareStatement("DELETE FROM market_chests WHERE stall_id=?")) {
+                d.setString(1, stallId); d.executeUpdate();
+            }
             try (PreparedStatement u = db.prepareStatement(
                 "UPDATE market_stalls SET owner_uuid=NULL,owner_name=NULL,expires_at=0,status='AVAILABLE' WHERE stall_id=?")) {
                 u.setString(1, stallId); u.executeUpdate();
@@ -1677,8 +1744,11 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
             db.commit();
             Player ownerPlayer = Bukkit.getPlayer(UUID.fromString(owner));
             if (ownerPlayer != null) msg(ownerPlayer, "Stall " + stallId + " has been released. Unsold stock is in your mailbox.");
-        } catch (Exception e) { db.rollback(); throw e; }
-        finally { db.setAutoCommit(true); }
+        } catch (Exception e) {
+            db.rollback();
+            if (releaseChestInventory != null && releaseChestSnapshot != null) releaseChestInventory.setContents(releaseChestSnapshot);
+            throw e;
+        } finally { db.setAutoCommit(true); }
     }
 
     private boolean marketCommand(CommandSender sender, String[] args) throws Exception {
@@ -1795,6 +1865,7 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
         }
         if (sub.equals("help")) {
             msg(player, "/market | /market rent | /market my | /market stock <price> | /market release");
+            msg(player, "Right-click a chest/barrel inside your stall once to register it. Stock it normally; hold one sample item and use /market stock <price> to set its unit price.");
             msg(player, "Admin: /market create <id> | /market wand | /market setarea <id>. Rent: " + MARKET_RENT_ES + " ES for 7 days.");
             return true;
         }
@@ -1913,15 +1984,16 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
         if (price < 1 || price > 1_000_000_000L) { msg(player, "Enter a valid price."); return; }
         if (!isActiveStallOwner(player, stallId)) { msg(player, "You do not own this active stall."); return; }
         ItemStack hand = player.getInventory().getItemInMainHand();
-        if (hand == null || hand.getType().isAir()) { msg(player, "Hold the item stack you want to stock in your main hand."); return; }
-        byte[] encoded = serializeItem(hand);
+        if (hand == null || hand.getType().isAir()) { msg(player, "Hold one example item in your main hand. It will not be consumed."); return; }
+        if (getMarketChestLocation(stallId) == null) { msg(player, "Right-click your stall's stock chest once to register it first."); return; }
+        ItemStack prototype = hand.clone();
+        prototype.setAmount(1);
         try (PreparedStatement p = db.prepareStatement(
-            "INSERT INTO market_stock(stall_id,owner_uuid,owner_name,item,price,created_at) VALUES(?,?,?,?,?,?)")) {
-            p.setString(1, stallId); p.setString(2, player.getUniqueId().toString()); p.setString(3, player.getName());
-            p.setBytes(4, encoded); p.setLong(5, price); p.setLong(6, System.currentTimeMillis()); p.executeUpdate();
+            "INSERT INTO market_prices(stall_id,item_key,item,price) VALUES(?,?,?,?) " +
+            "ON CONFLICT(stall_id,item_key) DO UPDATE SET item=excluded.item,price=excluded.price")) {
+            p.setString(1, stallId); p.setString(2, itemKey(prototype)); p.setBytes(3, serializeItem(prototype)); p.setLong(4, price); p.executeUpdate();
         }
-        player.getInventory().setItemInMainHand(null);
-        msg(player, "Stocked the held item in stall " + stallId + " for " + price + " ES.");
+        msg(player, "Set " + prototype.getType() + " to " + price + " ES each. Your example item was not consumed.");
         openStallManagement(player, stallId);
     }
 
@@ -1934,7 +2006,7 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
             long[] prices = {1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000};
             for (int i = 0; i < prices.length; i++) {
                 long price = prices[i];
-                inv.setItem(i, menuItem(Material.EMERALD, price + " ES", "§7Set the held item's price to " + price + " ES.", "§eClick to stock item."));
+                inv.setItem(i, menuItem(Material.EMERALD, price + " ES", "§7Set the held item's price to " + price + " ES each.", "§eClick to save this price."));
                 holder.prices.put(i, price);
             }
             inv.setItem(22, menuItem(Material.ARROW, "Back to Stall Management"));
@@ -1948,79 +2020,97 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
             MarketStallHolder holder = new MarketStallHolder(stallId, true);
             Inventory inv = Bukkit.createInventory(holder, 54, "§8Manage Stall " + stallId);
             holder.inventory = inv;
-            try (PreparedStatement q = db.prepareStatement("SELECT id,item,price FROM market_stock WHERE stall_id=? ORDER BY id LIMIT 45")) {
-                q.setString(1, stallId);
-                try (ResultSet r = q.executeQuery()) {
-                    int slot = 0;
-                    while (r.next()) {
-                        ItemStack display = deserializeItem(r.getBytes("item"));
-                        ItemMeta meta = display.getItemMeta();
-                        List<String> lore = meta.hasLore() && meta.getLore() != null ? new ArrayList<>(meta.getLore()) : new ArrayList<>();
-                        lore.add("§7Price: §b" + r.getLong("price") + " ES");
-                        lore.add("§eClick to remove and return to your mailbox");
-                        meta.setLore(lore); display.setItemMeta(meta);
-                        inv.setItem(slot, display); holder.stockIds.put(slot, r.getLong("id")); slot++;
+            Location chestLocation = getMarketChestLocation(stallId);
+            if (chestLocation == null) {
+                inv.setItem(22, menuItem(Material.CHEST, "Register Stock Chest", "§7Right-click a chest/barrel inside your stall area."));
+            } else {
+                Inventory chestInventory = getChestInventory(stallId);
+                int slot = 0;
+                if (chestInventory != null) {
+                    try (PreparedStatement q = db.prepareStatement("SELECT item,price FROM market_prices WHERE stall_id=? ORDER BY rowid LIMIT 45")) {
+                        q.setString(1, stallId);
+                        try (ResultSet r = q.executeQuery()) {
+                            while (r.next() && slot < 45) {
+                                ItemStack prototype = deserializeItem(r.getBytes("item"));
+                                int count = countMatching(chestInventory, prototype);
+                                if (count <= 0) continue;
+                                ItemStack display = prototype.clone();
+                                display.setAmount(Math.min(display.getMaxStackSize(), count));
+                                ItemMeta meta = display.getItemMeta();
+                                List<String> lore = meta.hasLore() && meta.getLore() != null ? new ArrayList<>(meta.getLore()) : new ArrayList<>();
+                                lore.add("§7Price: §b" + r.getLong("price") + " ES each");
+                                lore.add("§7Physical stock: §f" + count);
+                                lore.add("§7Manage stock directly in your chest.");
+                                meta.setLore(lore); display.setItemMeta(meta);
+                                inv.setItem(slot++, display);
+                            }
+                        }
                     }
                 }
             }
-            inv.setItem(49, menuItem(Material.HOPPER, "Add Held Item", "§7Hold an item in your main hand.", "§7Choose its price in the next menu."));
-            inv.setItem(51, menuItem(Material.BARREL, "View Customer Shop", "§7Preview your stall's public shop."));
-            inv.setItem(53, menuItem(Material.BARRIER, "Release Stall", "§cRelease now; unsold items go to your mailbox."));
+            inv.setItem(49, menuItem(Material.HOPPER, "Set Item Price", "§7Hold one example item in your main hand.", "§7Choose its price; the item stays with you."));
+            inv.setItem(51, menuItem(Material.BARREL, "View Customer Shop", "§7Preview the items in your stock chest."));
+            inv.setItem(53, menuItem(Material.BARRIER, "Release Stall", "§cAll remaining chest items go to your mailbox."));
             player.openInventory(inv);
         } catch (Exception e) { getLogger().warning("Could not open stall management: " + e.getMessage()); msg(player, "Could not open stall management."); }
     }
 
     private void openStallShop(Player player, String stallId) {
         try {
+            if (!isRentedActiveStall(stallId)) { msg(player, "This stall is not currently rented."); return; }
+            Inventory chestInventory = getChestInventory(stallId);
+            if (chestInventory == null) { msg(player, "This stall has no registered stock chest."); return; }
             MarketStallHolder holder = new MarketStallHolder(stallId, false);
             Inventory inv = Bukkit.createInventory(holder, 54, "§8Stall Shop " + stallId);
             holder.inventory = inv;
-            try (PreparedStatement q = db.prepareStatement(
-                "SELECT s.id,s.item,s.price,s.owner_name FROM market_stock s JOIN market_stalls t ON t.stall_id=s.stall_id " +
-                "WHERE s.stall_id=? AND t.status='RENTED' AND t.expires_at>? ORDER BY s.id LIMIT 45")) {
-                q.setString(1, stallId); q.setLong(2, System.currentTimeMillis());
+            try (PreparedStatement q = db.prepareStatement("SELECT item,price FROM market_prices WHERE stall_id=? ORDER BY rowid LIMIT 45")) {
+                q.setString(1, stallId);
                 try (ResultSet r = q.executeQuery()) {
                     int slot = 0;
-                    while (r.next()) {
-                        ItemStack display = deserializeItem(r.getBytes("item"));
+                    while (r.next() && slot < 45) {
+                        ItemStack prototype = deserializeItem(r.getBytes("item"));
+                        int count = countMatching(chestInventory, prototype);
+                        if (count <= 0) continue;
+                        long price = r.getLong("price");
+                        ItemStack display = prototype.clone();
+                        display.setAmount(Math.min(display.getMaxStackSize(), count));
                         ItemMeta meta = display.getItemMeta();
                         List<String> lore = meta.hasLore() && meta.getLore() != null ? new ArrayList<>(meta.getLore()) : new ArrayList<>();
-                        lore.add("§7Price: §b" + r.getLong("price") + " ES");
-                        lore.add("§7Seller: §f" + r.getString("owner_name"));
+                        lore.add("§7Price: §b" + price + " ES each");
+                        lore.add("§7Available: §f" + count);
                         lore.add("§7Market fee: §e5% (paid from sale price)");
-                        lore.add("§eClick to purchase");
+                        lore.add("§eClick to choose quantity");
                         meta.setLore(lore); display.setItemMeta(meta);
-                        inv.setItem(slot, display); holder.stockIds.put(slot, r.getLong("id")); slot++;
+                        inv.setItem(slot, display);
+                        holder.offers.put(slot, new MarketOffer(stallId, prototype, price, count));
+                        slot++;
                     }
                 }
             }
-            inv.setItem(49, menuItem(Material.ARROW, "Back", "§7Close the shop menu."));
+            inv.setItem(49, menuItem(Material.ARROW, "Close"));
             player.openInventory(inv);
         } catch (Exception e) { getLogger().warning("Could not open stall shop: " + e.getMessage()); msg(player, "Could not open this stall's shop."); }
     }
 
     private void openMarketMenu(Player player, int page) {
         try {
+            List<MarketOffer> allOffers = getAllMarketOffers();
             MarketHolder holder = new MarketHolder(Math.max(0, page));
             Inventory inv = Bukkit.createInventory(holder, 54, "§8OBELISK Player Market"); holder.inventory = inv;
-            try (PreparedStatement q = db.prepareStatement(
-                "SELECT s.id,s.stall_id,s.item,s.price,s.owner_name FROM market_stock s " +
-                "JOIN market_stalls t ON t.stall_id=s.stall_id WHERE t.status='RENTED' AND t.expires_at>? ORDER BY s.id LIMIT 45 OFFSET ?")) {
-                q.setLong(1, System.currentTimeMillis()); q.setInt(2, holder.page * 45);
-                try (ResultSet r = q.executeQuery()) {
-                    int slot = 0;
-                    while (r.next() && slot < 45) {
-                        ItemStack display = deserializeItem(r.getBytes("item"));
-                        ItemMeta meta = display.getItemMeta();
-                        List<String> lore = meta.hasLore() && meta.getLore() != null ? new ArrayList<>(meta.getLore()) : new ArrayList<>();
-                        lore.add("§7Price: §b" + r.getLong("price") + " ES");
-                        lore.add("§7Seller: " + r.getString("owner_name"));
-                        lore.add("§7Stall: " + r.getString("stall_id"));
-                        lore.add("§7Market fee: §e5% (paid from sale price)");
-                        lore.add("§eClick to purchase"); meta.setLore(lore); display.setItemMeta(meta);
-                        inv.setItem(slot, display); holder.stockIds.put(slot, r.getLong("id")); slot++;
-                    }
-                }
+            int start = holder.page * 45;
+            for (int i = start, slot = 0; i < Math.min(allOffers.size(), start + 45); i++, slot++) {
+                MarketOffer offer = allOffers.get(i);
+                ItemStack display = offer.item.clone();
+                display.setAmount(Math.min(display.getMaxStackSize(), offer.stock));
+                ItemMeta meta = display.getItemMeta();
+                List<String> lore = meta.hasLore() && meta.getLore() != null ? new ArrayList<>(meta.getLore()) : new ArrayList<>();
+                lore.add("§7Price: §b" + offer.price + " ES each");
+                lore.add("§7Available: §f" + offer.stock);
+                lore.add("§7Stall: §f" + offer.stallId);
+                lore.add("§7Market fee: §e5% (paid from sale price)");
+                lore.add("§eClick to choose quantity");
+                meta.setLore(lore); display.setItemMeta(meta);
+                inv.setItem(slot, display); holder.offers.put(slot, offer);
             }
             inv.setItem(45, menuItem(Material.ARROW, "Previous page"));
             inv.setItem(47, menuItem(Material.BOOK, "My Stall", "§7Manage your rented stall."));
@@ -2064,45 +2154,33 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
         event.setCancelled(true);
         if (event.getClickedInventory() != event.getView().getTopInventory()) return;
         int slot = event.getRawSlot();
-        Long stockId = holder.stockIds.get(slot);
-        if (stockId != null) {
-            if (!holder.ownerMenu) {
-                try { purchaseMarketStock(player, stockId); openStallShop(player, holder.stallId); }
-                catch (Exception e) { getLogger().warning("Stall purchase failed: " + e.getMessage()); msg(player, "Purchase failed. Please try again."); }
-            } else {
-                try {
-                    if (!isActiveStallOwner(player, holder.stallId)) { msg(player, "You no longer own this stall."); return; }
-                    db.setAutoCommit(false);
-                    try {
-                        byte[] itemBytes;
-                        try (PreparedStatement q = db.prepareStatement("SELECT item FROM market_stock WHERE id=? AND stall_id=?")) {
-                            q.setLong(1, stockId); q.setString(2, holder.stallId);
-                            try (ResultSet r = q.executeQuery()) { if (!r.next()) { db.rollback(); return; } itemBytes = r.getBytes(1); }
-                        }
-                        addItemMail(player.getUniqueId(), deserializeItem(itemBytes), "Removed stock from stall " + holder.stallId);
-                        try (PreparedStatement d = db.prepareStatement("DELETE FROM market_stock WHERE id=? AND stall_id=?")) {
-                            d.setLong(1, stockId); d.setString(2, holder.stallId); d.executeUpdate();
-                        }
-                        db.commit();
-                    } catch (Exception e) { db.rollback(); throw e; }
-                    finally { db.setAutoCommit(true); }
-                    msg(player, "Item removed. It is waiting in your mailbox.");
-                    openStallManagement(player, holder.stallId);
-                } catch (Exception e) { getLogger().warning("Could not remove stall stock: " + e.getMessage()); msg(player, "Could not remove that stock item."); }
-            }
+        if (!holder.ownerMenu) {
+            MarketOffer offer = holder.offers.get(slot);
+            if (offer != null) { openMarketQuantityMenu(player, offer); return; }
+            if (slot == 49) player.closeInventory();
             return;
         }
-        if (holder.ownerMenu && slot == 49) {
-            openMarketPriceMenu(player, holder.stallId);
-        } else if (holder.ownerMenu && slot == 51) {
-            openStallShop(player, holder.stallId);
-        } else if (holder.ownerMenu && slot == 53) {
+        if (slot == 49) openMarketPriceMenu(player, holder.stallId);
+        else if (slot == 51) openStallShop(player, holder.stallId);
+        else if (slot == 53) {
             player.closeInventory();
-            try { releaseStallToMailbox(holder.stallId, "Market stall released"); msg(player, "Your stall has been released. Unsold stock was sent to your mailbox."); }
+            try { releaseStallToMailbox(holder.stallId, "Market stall released"); msg(player, "Your stall has been released. All remaining chest items were sent to your mailbox."); }
             catch (Exception e) { getLogger().warning("Stall release failed: " + e.getMessage()); msg(player, "Could not release the stall."); }
-        } else if (!holder.ownerMenu && slot == 49) {
-            player.closeInventory();
         }
+    }
+
+    @EventHandler
+    public void onMarketQuantityMenuClick(InventoryClickEvent event) {
+        if (!(event.getWhoClicked() instanceof Player player)) return;
+        if (!(event.getView().getTopInventory().getHolder() instanceof MarketQuantityHolder holder)) return;
+        event.setCancelled(true);
+        if (event.getClickedInventory() != event.getView().getTopInventory()) return;
+        if (event.getRawSlot() == 22) { player.closeInventory(); return; }
+        Integer quantity = holder.quantities.get(event.getRawSlot());
+        if (quantity == null) return;
+        player.closeInventory();
+        try { purchaseChestStock(player, holder.stallId, holder.item, holder.unitPrice, quantity); }
+        catch (Exception e) { getLogger().warning("Chest market purchase failed: " + e.getMessage()); msg(player, "Purchase failed. Please try again."); }
     }
 
     @EventHandler
@@ -2131,10 +2209,183 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
         if (slot == 53) { openMarketMenu(player, holder.page + 1); return; }
         if (slot == 47) { openMyStall(player); return; }
         if (slot == 49) { openMarketRentMenu(player); return; }
-        Long stockId = holder.stockIds.get(slot);
-        if (stockId == null) return;
-        try { purchaseMarketStock(player, stockId); openMarketMenu(player, holder.page); }
-        catch (Exception e) { getLogger().warning("Market purchase failed: " + e.getMessage()); msg(player, "Purchase failed. Please try again."); }
+        MarketOffer offer = holder.offers.get(slot);
+        if (offer != null) openMarketQuantityMenu(player, offer);
+    }
+
+    private String itemKey(ItemStack item) throws Exception {
+        return Base64.getEncoder().encodeToString(serializeItem(item));
+    }
+
+    private String locationKey(Location location) {
+        return location.getWorld().getName() + ":" + location.getBlockX() + ":" + location.getBlockY() + ":" + location.getBlockZ();
+    }
+
+    private String getMarketChestLocationKey(String stallId) throws SQLException {
+        try (PreparedStatement q = db.prepareStatement("SELECT world,x,y,z FROM market_chests WHERE stall_id=?")) {
+            q.setString(1, stallId);
+            try (ResultSet r = q.executeQuery()) {
+                return r.next() ? r.getString("world") + ":" + r.getInt("x") + ":" + r.getInt("y") + ":" + r.getInt("z") : null;
+            }
+        }
+    }
+
+    private void saveMarketChest(String stallId, Location location) throws SQLException {
+        try (PreparedStatement p = db.prepareStatement(
+            "INSERT INTO market_chests(stall_id,world,x,y,z) VALUES(?,?,?,?,?) " +
+            "ON CONFLICT(stall_id) DO UPDATE SET world=excluded.world,x=excluded.x,y=excluded.y,z=excluded.z")) {
+            p.setString(1, stallId); p.setString(2, location.getWorld().getName());
+            p.setInt(3, location.getBlockX()); p.setInt(4, location.getBlockY()); p.setInt(5, location.getBlockZ()); p.executeUpdate();
+        }
+    }
+
+    private Location getMarketChestLocation(String stallId) throws SQLException {
+        try (PreparedStatement q = db.prepareStatement("SELECT world,x,y,z FROM market_chests WHERE stall_id=?")) {
+            q.setString(1, stallId);
+            try (ResultSet r = q.executeQuery()) {
+                if (!r.next()) return null;
+                org.bukkit.World world = Bukkit.getWorld(r.getString("world"));
+                return world == null ? null : new Location(world, r.getInt("x"), r.getInt("y"), r.getInt("z"));
+            }
+        }
+    }
+
+    private boolean isRegisteredMarketChest(String stallId, Location location) throws SQLException {
+        String key = getMarketChestLocationKey(stallId);
+        return key != null && key.equals(locationKey(location));
+    }
+
+    private Inventory getChestInventory(String stallId) throws SQLException {
+        Location location = getMarketChestLocation(stallId);
+        if (location == null || !location.getChunk().isLoaded()) return null;
+        if (!(location.getBlock().getState() instanceof Container container)) return null;
+        return container.getInventory();
+    }
+
+    private boolean isRentedActiveStall(String stallId) throws SQLException {
+        try (PreparedStatement q = db.prepareStatement("SELECT 1 FROM market_stalls WHERE stall_id=? AND status='RENTED' AND expires_at>?")) {
+            q.setString(1, stallId); q.setLong(2, System.currentTimeMillis());
+            try (ResultSet r = q.executeQuery()) { return r.next(); }
+        }
+    }
+
+    private int countMatching(Inventory inventory, ItemStack prototype) {
+        int count = 0;
+        for (ItemStack stack : inventory.getContents())
+            if (stack != null && !stack.getType().isAir() && stack.isSimilar(prototype)) count += stack.getAmount();
+        return count;
+    }
+
+    private List<MarketOffer> getAllMarketOffers() throws Exception {
+        List<MarketOffer> offers = new ArrayList<>();
+        try (PreparedStatement q = db.prepareStatement(
+            "SELECT p.stall_id,p.item,p.price FROM market_prices p JOIN market_stalls s ON s.stall_id=p.stall_id " +
+            "WHERE s.status='RENTED' AND s.expires_at>? ORDER BY p.stall_id,p.rowid")) {
+            q.setLong(1, System.currentTimeMillis());
+            try (ResultSet r = q.executeQuery()) {
+                while (r.next()) {
+                    String stallId = r.getString("stall_id");
+                    ItemStack prototype = deserializeItem(r.getBytes("item"));
+                    Inventory chest = getChestInventory(stallId);
+                    if (chest == null) continue;
+                    int count = countMatching(chest, prototype);
+                    if (count > 0) offers.add(new MarketOffer(stallId, prototype, r.getLong("price"), count));
+                }
+            }
+        }
+        return offers;
+    }
+
+    private void openMarketQuantityMenu(Player player, MarketOffer offer) {
+        try {
+            Inventory chest = getChestInventory(offer.stallId);
+            if (chest == null) { msg(player, "The stall chest is unavailable."); return; }
+            int available = countMatching(chest, offer.item);
+            if (available <= 0) { msg(player, "That item is out of stock."); return; }
+            MarketQuantityHolder holder = new MarketQuantityHolder(offer.stallId, offer.item, offer.price);
+            Inventory inv = Bukkit.createInventory(holder, 27, "§8Choose Purchase Quantity");
+            holder.inventory = inv;
+            int maxPurchase = Math.min(64, offer.item.getMaxStackSize());
+            int[] choices = {1, 8, 16, 32, 64};
+            int[] slots = {10, 11, 12, 13, 14};
+            for (int i = 0; i < choices.length; i++) {
+                if (choices[i] > maxPurchase) continue;
+                int quantity = Math.min(choices[i], available);
+                if (i > 0 && quantity == Math.min(choices[i - 1], available)) continue;
+                long total = Math.multiplyExact(offer.price, quantity);
+                ItemStack button = new ItemStack(Material.PAPER);
+                ItemMeta meta = button.getItemMeta();
+                meta.setDisplayName("§eBuy " + quantity);
+                meta.setLore(Arrays.asList("§7Unit price: §b" + offer.price + " ES", "§7Total: §b" + total + " ES", "§7Available: " + available, "§eClick to purchase"));
+                button.setItemMeta(meta); inv.setItem(slots[i], button); holder.quantities.put(slots[i], quantity);
+            }
+            ItemStack info = offer.item.clone(); info.setAmount(Math.min(info.getMaxStackSize(), available));
+            ItemMeta infoMeta = info.getItemMeta();
+            List<String> lore = infoMeta.hasLore() && infoMeta.getLore() != null ? new ArrayList<>(infoMeta.getLore()) : new ArrayList<>();
+            lore.add("§7Price per item: §b" + offer.price + " ES"); lore.add("§7Available: §f" + available);
+            infoMeta.setLore(lore); info.setItemMeta(infoMeta); inv.setItem(4, info);
+            inv.setItem(22, menuItem(Material.ARROW, "Back / Close"));
+            player.openInventory(inv);
+        } catch (Exception e) { getLogger().warning("Could not open purchase quantity menu: " + e.getMessage()); msg(player, "Could not open the purchase menu."); }
+    }
+
+    private void purchaseChestStock(Player buyer, String stallId, ItemStack prototype, long unitPrice, int quantity) throws Exception {
+        if (quantity < 1 || quantity > Math.min(64, prototype.getMaxStackSize())) throw new IllegalArgumentException("Invalid quantity");
+        if (!isRentedActiveStall(stallId)) { msg(buyer, "This stall is no longer active."); return; }
+        if (isActiveStallOwner(buyer, stallId)) { msg(buyer, "You cannot buy from your own stall."); return; }
+        Inventory chest = getChestInventory(stallId);
+        if (chest == null) { msg(buyer, "The stall chest is unavailable."); return; }
+        long total = Math.multiplyExact(unitPrice, quantity);
+        ItemStack[] before = cloneContents(chest.getContents());
+        int remaining = quantity;
+        for (int i = 0; i < chest.getSize() && remaining > 0; i++) {
+            ItemStack stack = chest.getItem(i);
+            if (stack == null || stack.getType().isAir() || !stack.isSimilar(prototype)) continue;
+            int take = Math.min(remaining, stack.getAmount());
+            int left = stack.getAmount() - take;
+            if (left <= 0) chest.setItem(i, null); else { stack.setAmount(left); chest.setItem(i, stack); }
+            remaining -= take;
+        }
+        if (remaining > 0) { chest.setContents(before); msg(buyer, "There is not enough stock anymore."); return; }
+        db.setAutoCommit(false);
+        try {
+            String ownerUuid, ownerName;
+            try (PreparedStatement q = db.prepareStatement("SELECT owner_uuid,owner_name FROM market_stalls WHERE stall_id=? AND status='RENTED' AND expires_at>?")) {
+                q.setString(1, stallId); q.setLong(2, System.currentTimeMillis());
+                try (ResultSet r = q.executeQuery()) {
+                    if (!r.next()) throw new IllegalStateException("This stall is no longer active.");
+                    ownerUuid = r.getString("owner_uuid"); ownerName = r.getString("owner_name");
+                }
+            }
+            long buyerBal = balance(buyer.getUniqueId(), buyer.getName());
+            if (buyerBal < total) throw new IllegalStateException("You need " + total + " ES to buy this quantity.");
+            long fee = feeFor(total);
+            long sellerGets = total - fee;
+            UUID sellerId = UUID.fromString(ownerUuid);
+            long sellerBal = balance(sellerId, ownerName);
+            setBalance(buyer.getUniqueId(), buyer.getName(), buyerBal - total);
+            setBalance(sellerId, ownerName, Math.addExact(sellerBal, sellerGets));
+            treasury(Math.addExact(treasury(), fee));
+            ItemStack purchased = prototype.clone(); purchased.setAmount(quantity);
+            addItemMail(buyer.getUniqueId(), purchased, "Player Market purchase from stall " + stallId);
+            log(buyer.getName(), ownerName, total, "MARKET_PURCHASE");
+            log(ownerName, "Central Bank", fee, "MARKET_FEE");
+            db.commit();
+            msg(buyer, "Purchased " + quantity + " item(s) for " + total + " ES. Your items are in your mailbox.");
+            Player seller = Bukkit.getPlayer(sellerId);
+            if (seller != null) msg(seller, "Your stall sold " + quantity + " item(s) for " + total + " ES. Fee: " + fee + " ES. You received " + sellerGets + " ES.");
+            deliverItemMail(buyer);
+        } catch (Exception e) {
+            db.rollback();
+            chest.setContents(before);
+            throw e;
+        } finally { db.setAutoCommit(true); }
+    }
+
+    private ItemStack[] cloneContents(ItemStack[] contents) {
+        ItemStack[] copy = new ItemStack[contents.length];
+        for (int i = 0; i < contents.length; i++) copy[i] = contents[i] == null ? null : contents[i].clone();
+        return copy;
     }
 
     private void purchaseMarketStock(Player buyer, long stockId) throws Exception {
@@ -2218,6 +2469,8 @@ public final class OBELISKEconomy extends JavaPlugin implements Listener {
                 "price INTEGER NOT NULL, created_at INTEGER NOT NULL)");
             s.executeUpdate("CREATE INDEX IF NOT EXISTS market_stock_stall ON market_stock(stall_id)");
             s.executeUpdate("CREATE TABLE IF NOT EXISTS market_areas (stall_id TEXT PRIMARY KEY, world TEXT NOT NULL, min_x INTEGER NOT NULL, min_y INTEGER NOT NULL, min_z INTEGER NOT NULL, max_x INTEGER NOT NULL, max_y INTEGER NOT NULL, max_z INTEGER NOT NULL)");
+            s.executeUpdate("CREATE TABLE IF NOT EXISTS market_chests (stall_id TEXT PRIMARY KEY, world TEXT NOT NULL, x INTEGER NOT NULL, y INTEGER NOT NULL, z INTEGER NOT NULL)");
+            s.executeUpdate("CREATE TABLE IF NOT EXISTS market_prices (stall_id TEXT NOT NULL, item_key TEXT NOT NULL, item BLOB NOT NULL, price INTEGER NOT NULL CHECK(price>0), PRIMARY KEY(stall_id,item_key))");
         }
     }
 
